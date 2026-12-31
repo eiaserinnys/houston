@@ -230,13 +230,20 @@ def test_key_match(api):
 
 
 def test_rate_per_request(api):
-    async def fail(data):
-        reject(400)
+    create = api.f.create
 
-    api.f.create = fail
+    async def launch(data):
+        if data["gpu"]["id"] == "a":
+            reject(400)
+        return await create(data)
+
+    api.f.create = launch
     for _ in range(10):
-        assert api.call("acquire", gpu="a", gpu_fallbacks=["b"]).status_code == 503
-    assert api.call("acquire").status_code == 429
+        response = api.call("create", gpu="a", gpu_fallbacks=["b"])
+        assert response.status_code == 200
+        pod_id = response.json()["pod_id"]
+        assert api.call("delete", pod_id=pod_id).status_code == 200
+    assert api.call("create").status_code == 429
 
 
 def test_cleanup_filter(api):
