@@ -14,6 +14,7 @@ from .core.db import connect
 from .core.scheduler import Scheduler
 from .providers.linode.stub import Linode
 from .providers.runpod.client import RunPod
+from .providers.runpod.launch import log_provider_error
 from .providers.runpod.pool import Pool
 
 MIN_CLIENT_VERSION = (0, 1, 0)
@@ -70,6 +71,7 @@ def create_app(config=None, api=None):
 
     @app.exception_handler(httpx.HTTPError)
     async def upstream(request, e):
+        log_provider_error(e)
         return JSONResponse({"detail": "provider_error"}, 502)
 
     @app.get("/health")

@@ -69,3 +69,10 @@ class HoustonClient:
                 if time.monotonic() + delay > end:
                     raise
                 time.sleep(delay)
+
+    def quarantine_pod(self, pod_id, reason, lease_id=None):
+        return self.request(
+            f"runpod/pods/{pod_id}/quarantine", {"reason": reason, "lease_id": lease_id}
+        )
+
+    report_unhealthy = quarantine_pod

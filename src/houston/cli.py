@@ -23,6 +23,9 @@ def main(argv=None):
     for field in ("provider", "actor", "action", "resource_id", "since", "limit"):
         audit.add_argument("--" + field)
     run = commands.add_parser("runpod").add_subparsers(dest="op", required=True)
+    quarantine = run.add_parser("quarantine")
+    quarantine.add_argument("pod_id")
+    quarantine.add_argument("--reason", required=True)
     reads = ["status", "list", "pool-status", "balance", "estimate", "verify-zero"]
     for name in reads + [
         "acquire",
@@ -55,6 +58,7 @@ def main(argv=None):
         if name == "release":
             p.add_argument("--terminate", action="store_true")
         if name == "cleanup":
+            p.add_argument("--pod-id")
             p.add_argument("--all", action="store_true")
     args = vars(parser.parse_args(argv))
     cmd = args.pop("cmd")
@@ -79,6 +83,8 @@ def main(argv=None):
         c = HoustonClient()
         if cmd != "runpod":
             result = c.get(cmd, **data)
+        elif op == "quarantine":
+            result = c.quarantine_pod(**data)
         elif op in reads:
             result = c.get("runpod/" + op, **data)
         elif op == "acquire":

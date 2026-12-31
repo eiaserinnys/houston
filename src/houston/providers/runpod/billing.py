@@ -3,10 +3,12 @@ import itertools
 from ...core.alerts import alert
 
 
+def gpu_rate(p, c):
+    return float(p.get("cost", p.get("costPerHr", c.hourly)))
+
+
 def rate(p, c):
-    return float(p.get("cost", p.get("costPerHr", c.hourly))) + float(
-        p.get("diskCostPerHr", c.disk_hourly)
-    )
+    return gpu_rate(p, c) + float(p.get("diskCostPerHr", c.disk_hourly))
 
 
 class Billing:

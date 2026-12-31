@@ -6,12 +6,22 @@ from pydantic import BaseModel, Field
 
 from ...core.audit import record
 from ...core.auth import admin, worker
+from ...core.db import transaction
 from ...core.destroy import DestroyBasis as B
 from .ledger import active, pod
 from .reaper import destroy, evaluate_deletion_basis
 
 
-class Input(BaseModel, extra="forbid"):
+class Report(BaseModel, extra="forbid"):
+    reason: str = Field(min_length=1)
+    lease_id: str | None = None
+
+
+class Ready(BaseModel, extra="forbid"):
+    actual_gpu: str | None = None
+
+
+class Input(Ready):
     pod_id: str = ""
     pool: str = Field(default="default", pattern="^[a-z0-9]{1,24}$")
     minutes: int = Field(default=30, gt=0)
@@ -70,6 +80,8 @@ def register(app, pool):
             if item["state"] not in ("idle", "leased"):
                 continue
             id = item["id"]
+            if args.pod_id and args.pod_id != id:
+                continue
             p = pod(pool.db, id)
             now = time.time()
             basis = (
@@ -92,6 +104,47 @@ def register(app, pool):
                 await destroy(pool, id, basis, user.name, now)
                 count += 1
         return {"remaining": remaining}
+
+    @app.post(prefix + "leases/{lease_id}/ssh-ready")
+    async def ready(lease_id: str, args: Ready, user=Depends(worker)):
+        row = pool.db.execute(
+            "select pod_id from runpod_leases where lease_id=? and state='active'",
+            (lease_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "unknown_lease")
+        return await change(
+            "ssh-ready",
+            Input(pod_id=row["pod_id"], lease_id=lease_id, actual_gpu=args.actual_gpu),
+            user,
+            None,
+        )
+
+    @app.post(prefix + "pods/{pod_id}/quarantine")
+    @app.post(prefix + "pods/{pod_id}/report-unhealthy")
+    async def quarantine(pod_id: str, args: Report, user=Depends(worker)):
+        db = pool.db
+        with transaction(db):
+            p = pod(db, pod_id)
+            if p["state"] not in ("idle", "leased"):
+                raise HTTPException(409, "inactive")
+            lease = active(db, pod_id)
+            if (
+                p["state"] == "leased"
+                and user.role != "admin"
+                and (not lease or lease["owner"] != user.token_id)
+            ):
+                raise HTTPException(403, "forbidden")
+            if args.lease_id and (not lease or args.lease_id != lease["lease_id"]):
+                raise HTTPException(409, "lease_mismatch")
+            now = time.time()
+            db.execute(
+                "update runpod_pods set quarantined_at=?,quarantine_reason=?,quarantined_by=?,"
+                "idle_until=case when state='idle' then ? else idle_until end where id=?",
+                (now, args.reason, user.name, now, pod_id),
+            )
+            record(db, "quarantine", user.name, pod_id, args.reason)
+        return pod(db, pod_id)
 
     @app.post(prefix + "{op}")
     async def change(

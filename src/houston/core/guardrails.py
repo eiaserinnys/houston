@@ -29,15 +29,6 @@ def check(pool, now, group):
         or len(slots) >= c.parallel
     ):
         capacity("pool_limit")
-    for seconds, limit in [(600, 10), (3600, 15)]:
-        if (
-            db.execute(
-                "select count(*) from audit_events where action='create' and outcome='intent' and at>=?",
-                (now - seconds,),
-            ).fetchone()[0]
-            >= limit
-        ):
-            raise HTTPException(429, "rate")
     recent = db.execute(
         "select action,at from audit_events where action in ('boot_failed','boot_ready') order by id desc limit 3"
     ).fetchall()
@@ -59,3 +50,15 @@ def check(pool, now, group):
         or burn + price * (1 + len(slots)) > c.burn_limit
     ):
         raise HTTPException(429, "budget")
+
+
+def check_rate(db, now):
+    for seconds, limit in [(600, 10), (3600, 15)]:
+        if (
+            db.execute(
+                "select count(*) from audit_events where action='create' and outcome='intent' and at>=?",
+                (now - seconds,),
+            ).fetchone()[0]
+            >= limit
+        ):
+            raise HTTPException(429, "rate")

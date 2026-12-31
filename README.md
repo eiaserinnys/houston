@@ -20,3 +20,26 @@ python -m houston.cli runpod release POD_ID
 ```
 
 Report readiness only after connecting. Use a unique key per acquisition and reuse it for transport retries. Local token create prints the only plaintext copy. Use token list and token revoke NAME locally. Workers can read audit history. Cleanup and forced deletion require admin access. See [architecture](docs/architecture.md).
+
+## GPU assignment and quarantine
+
+`acquire`, `status`, `list` and `pool-status` distinguish the first choice
+(`requested_gpu`) from the assigned model (`actual_gpu`). The provider ID
+(`gpu`) remains available for matching. After connecting, the lease owner
+can POST `{"actual_gpu":"GPU-B"}` to `/v1/runpod/leases/{lease_id}/ssh-ready`
+to record the measured model. The caller's hourly limit covers compute.
+Server limits and reported hourly cost include disk.
+
+```python
+lease = client.acquire(gpu="GPU-A", gpu_fallbacks=["GPU-B"])
+client.quarantine_pod(lease["pod_id"], reason="driver failure")
+```
+
+`client.report_unhealthy` is an alias. Workers can quarantine their leased
+pods or idle pods. Only admins can report another worker's leased pod.
+Quarantine blocks reuse immediately. The reaper collects idle pods after
+the report and busy pool pods after release.
+
+```sh
+houston runpod quarantine "$POD_ID" --reason "driver failure"
+```

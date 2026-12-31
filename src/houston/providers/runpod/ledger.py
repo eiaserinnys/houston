@@ -31,7 +31,7 @@ def pod(db, id):
     r = db.execute("select * from runpod_pods where id=?", (id,)).fetchone()
     if not r:
         raise HTTPException(404, "unknown_pod")
-    return dict(r)
+    return dict(r, quarantined=r["quarantined_at"] is not None)
 
 
 def forget(db, name):
@@ -56,17 +56,25 @@ def recover(pool, snaps, now):
             forget(db, name)
 
 
-def assign(db, id, user, now, args, reused, key, snap, attempts, ttl):
+def assign(db, id, user, now, args, reused, key, snap, attempts, spec):
     p = pod(db, id)
     expires = min(now + args.minutes * 60, p["created"] + p["lifetime"] - 300)
     lease = str(uuid.uuid4())
     db.execute(
-        "update runpod_pods set state='leased',idle_until=NULL,idle_ttl_minutes=? where id=?",
-        (ttl, id),
+        "update runpod_pods set state='leased',idle_until=NULL,idle_ttl_minutes=?, requested_gpu=? where id=?",
+        (spec.ttl, spec.requested, id),
     )
     db.execute(
-        "insert into runpod_leases(pod_id,owner,state,expires_at,lease_id,holder) values(?,?,'active',?,?,?)",
-        (id, user.token_id, expires, lease, args.holder),
+        "insert into runpod_leases(pod_id,owner,state,expires_at,lease_id,holder,requested_gpu,actual_gpu) values(?,?,'active',?,?,?,?,?)",
+        (
+            id,
+            user.token_id,
+            expires,
+            lease,
+            args.holder,
+            spec.requested,
+            p["actual_gpu"],
+        ),
     )
     result = {
         k: p[k]
@@ -74,6 +82,8 @@ def assign(db, id, user, now, args, reused, key, snap, attempts, ttl):
     }
     result.update(
         pod_id=id,
+        requested_gpu=spec.requested,
+        actual_gpu=p["actual_gpu"],
         lease_id=lease,
         expires_at=expires,
         reused=reused,

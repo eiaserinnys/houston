@@ -8,9 +8,9 @@ from fastapi import HTTPException
 from ...core.audit import record
 from ...core.db import transaction
 from ...core.destroy import DestroyBasis as B
-from ...core.guardrails import check
+from ...core.guardrails import check, check_rate
 from .billing import Billing, rate
-from .launch import Launch, classify, rejected
+from .launch import Launch, classify, log_provider_error, rejected
 from .ledger import active, assign, forget, pod, replay
 from .reaper import destroy, evaluate_deletion_basis, sweep
 
@@ -48,7 +48,7 @@ class Pool:
 
     def inventory(self):
         managed = {
-            r["id"]: dict(r)
+            r["id"]: dict(r, quarantined=r["quarantined_at"] is not None)
             for r in self.db.execute(
                 "select p.*,l.holder,l.lease_id,l.expires_at from runpod_pods p left join runpod_leases l on p.id=l.pod_id and l.state='active' where p.state not in ('deleted','terminated_externally')"
             )
@@ -58,6 +58,10 @@ class Pool:
                 "id": id,
                 "state": "unmanaged",
                 "gpu": None,
+                "requested_gpu": None,
+                "actual_gpu": (self.snapshots[id].get("gpu") or {}).get("id"),
+                "quarantined": False,
+                "quarantine_reason": None,
                 "image": None,
                 "holder": None,
                 "lease_id": None,
@@ -85,13 +89,13 @@ class Pool:
         if not once:
             with transaction(db):
                 for row in db.execute(
-                    "select * from runpod_pods where state='idle' and mode='pool' and pool=? and created+lifetime>? order by idle_until",
+                    "select * from runpod_pods where state='idle' and quarantined_at is null and mode='pool' and pool=? and created+lifetime>? order by idle_until",
                     (args.pool, now + args.minutes * 60 + 300),
                 ):
                     id = row["id"]
                     if (
-                        spec.matches(row)
-                        and id in self.remote
+                        id in self.remote
+                        and spec.matches(row, self.snapshots[id])
                         and not evaluate_deletion_basis(
                             dict(row),
                             None,
@@ -116,7 +120,7 @@ class Pool:
                             key,
                             self.snapshots[id],
                             [],
-                            spec.ttl,
+                            spec,
                         )
         if self.billing.cached is None:
             rows = await self.api.list()
@@ -132,6 +136,9 @@ class Pool:
                 if prior := replay(db, user, key, payload):
                     return prior
                 check(self, now, args.pool)
+                if index == 0:
+                    check_rate(db, now)
+                    record(db, "create", user.name, name, "cold", "intent")
                 if key:
                     db.execute(
                         "insert into operations(actor,key,payload,created_at,reservation_name) values(?,?,?,?,?)",
@@ -140,19 +147,20 @@ class Pool:
                 db.execute(
                     "insert into runpod_slot_reservations values(?,?)", (name, now)
                 )
-                record(db, "create", user.name, name, "cold", "intent")
             data = spec.template | {
                 "name": name,
                 "stopAt": datetime.fromtimestamp(now + spec.lifetime, UTC).isoformat(),
             }
             if gpu:
-                data["gpuTypeIds"] = [gpu]
+                data["gpu"] = {"count": 1} | data.get("gpu", {}) | {"id": gpu}
             try:
                 created = await self.api.create(data)
                 attempts.append({"gpu": gpu, "outcome": "ok"})
                 break
             except httpx.HTTPError as error:
                 kind, status = classify(error)
+                if kind == "provider_error":
+                    log_provider_error(error)
                 attempts.append({"gpu": gpu, "outcome": kind})
                 retry = kind == "gpu_unavailable" and index + 1 < len(candidates)
                 with transaction(db):
@@ -170,12 +178,13 @@ class Pool:
                 if not retry:
                     raise rejected(kind, status, attempts) from error
         id = created["id"]
+        assigned = (created.get("gpu") or {}).get("id") or gpu
         price = rate(created, c)
         self.remote[id] = price
         self.snapshots[id] = created
         with transaction(db):
             db.execute(
-                "insert into runpod_pods(id,name,state,mode,pool,created,lifetime,boot_deadline_epoch,rate,gpu,image,disk_gb,idle_ttl_minutes) values(?,?,'rollback',?,?,?,?,?,?,?,?,?,?)",
+                "insert into runpod_pods(id,name,state,mode,pool,created,lifetime,boot_deadline_epoch,rate,gpu,requested_gpu,actual_gpu,image,disk_gb,idle_ttl_minutes) values(?,?,'rollback',?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     id,
                     name,
@@ -185,16 +194,21 @@ class Pool:
                     spec.lifetime,
                     now + c.boot_seconds,
                     price,
-                    gpu,
+                    assigned,
+                    spec.requested,
+                    assigned,
                     spec.image,
                     spec.disk,
                     spec.ttl,
                 ),
             )
             record(db, "create", user.name, id, "cold")
-            if price <= spec.cap and sum(self.remote.values()) <= c.burn_limit:
+            if (
+                spec.affordable(created, price)
+                and sum(self.remote.values()) <= c.burn_limit
+            ):
                 result = assign(
-                    db, id, user, now, args, False, key, created, attempts, spec.ttl
+                    db, id, user, now, args, False, key, created, attempts, spec
                 )
                 forget(db, name)
                 return result
@@ -223,12 +237,22 @@ class Pool:
         if not lease or now >= max(lease["expires_at"], self.started) + c.grace_sec:
             raise HTTPException(409, "expired")
         if op == "ssh-ready":
-            if p["ssh_observed_at"] is None:
-                db.execute(
-                    "update runpod_pods set ssh_observed_at=?,boot_deadline_epoch=NULL where id=?",
-                    (now, id),
-                )
-                record(db, "boot_ready", user.name, id)
+            with transaction(db):
+                if p["ssh_observed_at"] is None:
+                    db.execute(
+                        "update runpod_pods set ssh_observed_at=?,boot_deadline_epoch=NULL where id=?",
+                        (now, id),
+                    )
+                    record(db, "boot_ready", user.name, id)
+                if args.actual_gpu:
+                    db.execute(
+                        "update runpod_pods set actual_gpu=? where id=?",
+                        (args.actual_gpu, id),
+                    )
+                    db.execute(
+                        "update runpod_leases set actual_gpu=? where id=?",
+                        (args.actual_gpu, lease["id"]),
+                    )
             return pod(db, id)
         if op == "renew":
             expiry = min(now + args.minutes * 60, p["created"] + p["lifetime"] - 300)
@@ -250,8 +274,12 @@ class Pool:
             return release | {"deleted": True}
         idle_until = (
             now
-            + (args.idle_ttl_minutes or p["idle_ttl_minutes"] or c.idle_ttl_minutes)
-            * 60
+            if p["quarantined_at"] is not None
+            else (
+                now
+                + (args.idle_ttl_minutes or p["idle_ttl_minutes"] or c.idle_ttl_minutes)
+                * 60
+            )
         )
         with transaction(db):
             db.execute(

@@ -45,7 +45,13 @@ def api(tmp_path):
     app = create_app(
         HoustonConfig(
             database=str(tmp_path / "test.db"),
-            runpod={"template": {"gpuCount": 1}, "hourly": 1},
+            runpod={
+                "template": {
+                    "gpu": {"count": 1, "id": "base"},
+                    "env": {"PUBLIC_KEY": "key-a"},
+                },
+                "hourly": 1,
+            },
         ),
         f,
     )
