@@ -54,16 +54,12 @@ def check(pool, now, group):
 
 def check_rate(db, now):
     # An ok 'cold' row marks a created pod; the /create echo, dry runs and replays log 'requested'.
-    windows = [
-        ("provider='runpod' and action='create' and outcome='intent'", 600, 10),
-        (
-            "provider='runpod' and action='create' and outcome='ok' and reason='cold'",
-            3600,
-            15,
-        ),
-    ]
+    condition = (
+        "provider='runpod' and action='create' and outcome='ok' and reason='cold'"
+    )
+    windows = [(600, 10), (3600, 15)]
     waits = []
-    for condition, seconds, limit in windows:
+    for seconds, limit in windows:
         rows = db.execute(
             f"select at from audit_events where {condition} and at>=?"
             " order by at desc limit ?",

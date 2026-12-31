@@ -56,6 +56,22 @@ def test_failed_creates_do_not_count(api, monkeypatch):
     assert response.json()["pod_id"]
 
 
+def test_out_of_stock_creates_do_not_rate_limit(api, monkeypatch):
+    freeze(monkeypatch, api)
+    create = api.f.create
+
+    async def fail(data):
+        out_of_stock()
+
+    api.f.create = fail
+    for _ in range(10):
+        assert api.call("create").status_code == 503
+    api.f.create = create
+    response = api.call("create")
+    assert response.status_code == 200
+    assert response.json()["pod_id"]
+
+
 def test_created_pods_rate_limit_and_retry(api, monkeypatch):
     clock = freeze(monkeypatch, api)
     for _ in range(9):
