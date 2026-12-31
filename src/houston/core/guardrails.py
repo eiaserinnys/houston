@@ -53,12 +53,31 @@ def check(pool, now, group):
 
 
 def check_rate(db, now):
-    for seconds, limit in [(600, 10), (3600, 15)]:
-        if (
-            db.execute(
-                "select count(*) from audit_events where action='create' and outcome='intent' and at>=?",
-                (now - seconds,),
-            ).fetchone()[0]
-            >= limit
-        ):
-            raise HTTPException(429, "rate")
+    # An ok 'cold' row marks a created pod; the /create echo, dry runs and replays log 'requested'.
+    windows = [
+        ("provider='runpod' and action='create' and outcome='intent'", 600, 10),
+        (
+            "provider='runpod' and action='create' and outcome='ok' and reason='cold'",
+            3600,
+            15,
+        ),
+    ]
+    waits = []
+    for condition, seconds, limit in windows:
+        rows = db.execute(
+            f"select at from audit_events where {condition} and at>=?"
+            " order by at desc limit ?",
+            (now - seconds, limit),
+        ).fetchall()
+        if len(rows) >= limit:
+            waits.append(int(rows[-1][0] + seconds - now) + 1)
+    if waits:
+        raise HTTPException(
+            429,
+            {
+                "detail": "rate",
+                "failure_kind": "rate",
+                "retryable": True,
+                "retry_after_sec": max(waits),
+            },
+        )
