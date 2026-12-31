@@ -43,3 +43,29 @@ the report and busy pool pods after release.
 ```sh
 houston runpod quarantine "$POD_ID" --reason "driver failure"
 ```
+
+## Linode nodes
+
+The Linode provider manages declared worker nodes from an inventory file
+(`linode.inventory_path` or `HOUSTON_LINODE_INVENTORY`). Copy
+`linode-inventory.example.yaml` to `linode-inventory.yaml` and adapt the
+profiles and nodes. Set `LINODE_TOKEN` in the environment. When the `linode`
+block is absent the provider stays in standby and all read routes return empty
+results.
+
+```sh
+houston linode status
+houston linode list
+houston linode plan
+houston linode render worker-01
+houston linode drift --skip-ssh
+houston linode apply --reason "nightly" --dry-run
+houston linode apply --reason "repair" --no-dry-run
+houston linode provision worker-01 --no-dry-run --key create-1
+houston linode replace worker-01 --new-label worker-01-new --no-dry-run --key replace-1
+houston linode delete worker-01 --reason "retired"
+houston linode scale-eval --queued 4
+```
+
+See [Linode provider](docs/linode.md) for inventory schema, drift severity,
+guardrails and autoscaling.

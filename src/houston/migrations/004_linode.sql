@@ -1,0 +1,1 @@
+CREATE TABLE linode_nodes(label TEXT PRIMARY KEY,profile TEXT,instance_id INTEGER,host TEXT,role TEXT,lifecycle TEXT,protected INTEGER DEFAULT 0,state TEXT,basis TEXT,spec_json TEXT,created_at REAL,updated_at REAL);

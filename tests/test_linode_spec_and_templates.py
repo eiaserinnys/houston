@@ -1,0 +1,266 @@
+import subprocess
+
+import pytest
+
+from houston.providers.linode.spec import LinodeInventory
+from houston.providers.linode.templates import render_node_bundle
+
+PROFILE = {
+    "instance": {
+        "region": "us-east",
+        "type": "g6-standard-2",
+        "image": "linode/debian12",
+        "backups_enabled": True,
+        "tags": ["worker"],
+        "hourly_usd": 0.12,
+    },
+    "os": {
+        "user": "worker",
+        "group": "worker",
+        "packages": ["git", "curl"],
+        "swap_gb": 4,
+        "tmpdir": "/var/tmp/worker",
+        "ufw_allowed_ports": ["22/tcp", "4105/tcp"],
+        "ipv6_unreachable_prefixes": ["2001:db8:10::/48", "2001:db8:20::/48"],
+    },
+    "systemd": {
+        "service_name": "haniel.service",
+        "working_dir": "/home/worker/runner",
+        "exec_start": "/usr/bin/env runner",
+        "environment": {
+            "CONTROL_PLANE_URL": "https://cp.example.com",
+            "MAX_CONCURRENT": "8",
+        },
+        "drop_ins": {"10-custom.conf": "[Service]\nLimitNOFILE=65536\n"},
+        "cgroup": {
+            "oom_policy": "continue",
+            "memory_max": "13.5G",
+            "memory_high": "12G",
+            "memory_swap_max": "2G",
+            "oom_group": True,
+        },
+        "isolation": {
+            "control_plane_oom_score_adj": -500,
+            "worker_child_oom_score_adj": 500,
+            "child_scope_slice": "houston-worker.slice",
+            "child_slice_memory_max": "10G",
+            "child_slice_memory_high": "9G",
+            "session_isolation_mode": "enforce",
+            "protected_processes": ["haniel", "soul-server"],
+        },
+    },
+    "runtimes": {
+        "python_version": "3.11",
+        "node_version": "20",
+        "pnpm_version": "9.0.0",
+        "python_venv_path": "/home/worker/runner/.venv",
+        "python_pth_file": "/home/worker/runner/.venv/lib/python3.11/site-packages/houston.pth",
+        "python_pth_target": "/opt/houston/src",
+        "python_packages": ["pyyaml", "httpx"],
+        "extra_binaries": ["git"],
+    },
+    "services": {
+        "required_env_keys": {
+            "/home/worker/.config/houston/worker.env": [
+                "CONTROL_PLANE_URL",
+                "HOUSTON_TOKEN",
+            ]
+        },
+        "required_files": [
+            {
+                "path": "/home/worker/runner/config.yaml",
+                "kind": "file",
+                "mode": "600",
+            },
+            {
+                "path": "/home/worker/runner/current",
+                "kind": "symlink",
+                "target": "/home/worker/runner/releases/1",
+            },
+        ],
+        "crontabs": [
+            {
+                "user": "worker",
+                "marker": "houston-sync",
+                "line": "*/5 * * * * /home/worker/runner/sync.sh # houston-sync",
+            }
+        ],
+        "runner_config_path": "/home/worker/runner/config.yaml",
+        "required_runner_repos": ["houston", "runner"],
+        "required_runner_services": ["haniel.service"],
+    },
+    "bindings": {
+        "control_plane_url": "https://cp.example.com",
+        "pairing_path": "/home/worker/.config/houston/pairing.json",
+        "agent_bindings": ["roselin", "blossom"],
+        "mcp_bindings": {"atom": "https://atom.example.com"},
+        "common_sync_paths": ["rules", "skills"],
+        "max_concurrent": 6,
+    },
+    "healthchecks": {
+        "systemd_active": ["haniel.service"],
+        "http_local": [
+            {
+                "url": "http://127.0.0.1:4105/health",
+                "expect_status": 200,
+                "expect_json": {"ok": True},
+            }
+        ],
+        "tcp_local": ["127.0.0.1:4105"],
+        "routes_v6_unreachable": ["2001:db8:10::/48"],
+    },
+}
+
+MINIMAL = {
+    "instance": {
+        "region": "us-east",
+        "type": "g6-nanode-1",
+        "image": "linode/debian12",
+    }
+}
+
+
+def inventory():
+    return LinodeInventory.model_validate(
+        {
+            "profiles": {"standard": PROFILE, "minimal": MINIMAL},
+            "nodes": [
+                {"label": "worker-01", "profile": "standard", "tags": ["pool-a"]},
+                {
+                    "label": "worker-02",
+                    "profile": "standard",
+                    "role": "persistent",
+                    "protected": True,
+                    "overrides": {
+                        "instance": {"tags": ["worker", "override"], "hourly_usd": 0.2},
+                        "systemd": {
+                            "environment": {
+                                "CONTROL_PLANE_URL": "https://cp2.example.com"
+                            },
+                            "cgroup": {"memory_high": "11G"},
+                        },
+                    },
+                },
+                {"label": "mini-01", "profile": "minimal"},
+            ],
+        }
+    )
+
+
+def test_resolve_deep_merge():
+    inv = inventory()
+    first = inv.resolve_node("worker-01")
+    assert first.instance.region == "us-east"
+    assert first.instance.hourly_usd == 0.12
+    assert first.tags == ["worker", "pool-a"]
+    assert first.systemd.environment == {
+        "CONTROL_PLANE_URL": "https://cp.example.com",
+        "MAX_CONCURRENT": "8",
+    }
+    second = inv.resolve_node("worker-02")
+    assert second.systemd.environment == {
+        "CONTROL_PLANE_URL": "https://cp2.example.com",
+        "MAX_CONCURRENT": "8",
+    }
+    assert second.systemd.cgroup.memory_max == "13.5G"
+    assert second.systemd.cgroup.memory_high == "11G"
+    assert second.systemd.isolation.control_plane_oom_score_adj == -500
+    assert second.instance.tags == ["worker", "override"]
+    assert second.tags == ["worker", "override"]
+    assert second.instance.hourly_usd == 0.2
+    assert second.role == "persistent" and second.protected is True
+    with pytest.raises(KeyError):
+        inv.resolve_node("missing-01")
+
+
+def test_render_memory_isolation():
+    spec = inventory().resolve_node("worker-02")
+    bundle = render_node_bundle(spec)
+    unit = bundle["systemd_unit"]
+    for line in [
+        "OOMPolicy=continue",
+        "MemoryMax=13.5G",
+        "MemoryHigh=11G",
+        "MemorySwapMax=2G",
+        "OOMGroup=true",
+        "WorkingDirectory=/home/worker/runner",
+        "ExecStart=/usr/bin/env runner",
+        'Environment="CONTROL_PLANE_URL=https://cp2.example.com"',
+        'Environment="TMPDIR=/var/tmp/worker"',
+        "KillMode=mixed",
+        "TimeoutStopSec=120",
+        "Restart=on-failure",
+    ]:
+        assert line in unit, line
+    confinement = bundle["drop_ins"]["30-memory-isolation.conf"]
+    for line in [
+        "OOMPolicy=continue",
+        "MemoryMax=13.5G",
+        "MemoryHigh=11G",
+        "MemorySwapMax=2G",
+        "OOMScoreAdjust=-500",
+        "HOUSTON_SESSION_ISOLATION_MODE=enforce",
+        "HOUSTON_CHILD_OOM_SCORE_ADJUST=500",
+        "HOUSTON_CHILD_SCOPE_SLICE=houston-worker.slice",
+        "HOUSTON_PROTECTED_PROCESSES=haniel,soul-server",
+    ]:
+        assert line in confinement, line
+    assert "LimitNOFILE=65536" in bundle["drop_ins"]["10-custom.conf"]
+    slice_unit = bundle["child_slice_unit"]
+    assert "[Slice]" in slice_unit
+    assert "MemoryMax=10G" in slice_unit and "MemoryHigh=9G" in slice_unit
+    assert bundle["tmpfiles_conf"] == "d /var/tmp/worker 0755 worker worker 30d\n"
+    prefer = bundle["ipv4_prefer_unit"]
+    assert "Type=oneshot" in prefer
+    assert "ExecStart=/usr/sbin/ip -6 route replace unreachable 2001:db8:10::/48" in prefer
+    assert "ExecStart=/usr/sbin/ip -6 route replace unreachable 2001:db8:20::/48" in prefer
+
+
+def test_render_minimal_omits_optional_units():
+    spec = inventory().resolve_node("mini-01")
+    bundle = render_node_bundle(spec)
+    assert bundle["child_slice_unit"] is None
+    assert bundle["ipv4_prefer_unit"] is None
+    assert list(bundle["drop_ins"]) == ["30-memory-isolation.conf"]
+    assert "OOMScoreAdjust" not in bundle["drop_ins"]["30-memory-isolation.conf"]
+
+
+def test_bootstrap_and_plan(tmp_path):
+    spec = inventory().resolve_node("worker-01")
+    bundle = render_node_bundle(spec)
+    assert bundle == render_node_bundle(spec)
+    script = bundle["bootstrap_script"]
+    markers = [
+        "apt-get install",
+        "groupadd",
+        "useradd",
+        "swapfile",
+        "tmp.mount",
+        "tmpfiles.d/worker-tmp.conf",
+        "ufw allow",
+        "ipv4-prefer.service",
+        "haniel.service",
+        "daemon-reload",
+        "apply_crontab",
+    ]
+    positions = [script.find(m) for m in markers]
+    assert all(p >= 0 for p in positions), list(zip(markers, positions))
+    assert positions == sorted(positions)
+    assert 'apply_crontab \'worker\' \'houston-sync\'' in script
+    assert "grep -Fq" in script
+    assert "swapon --show" in script
+    assert "getent group" in script
+    assert "systemctl mask tmp.mount" in script
+    path = tmp_path / "bootstrap.sh"
+    path.write_text(script)
+    result = subprocess.run(
+        ["bash", "-n", str(path)], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    plan = bundle["control_plane_plan"]
+    assert plan["pairing_path"] == "/home/worker/.config/houston/pairing.json"
+    assert plan["agent_bindings"] == ["roselin", "blossom"]
+    assert plan["mcp_bindings"] == {"atom": "https://atom.example.com"}
+    assert plan["common_sync_paths"] == ["rules", "skills"]
+    assert plan["max_concurrent"] == 6
+    assert plan["healthchecks"]["systemd_active"] == ["haniel.service"]

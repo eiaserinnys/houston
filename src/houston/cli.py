@@ -60,6 +60,62 @@ def main(argv=None):
         if name == "cleanup":
             p.add_argument("--pod-id")
             p.add_argument("--all", action="store_true")
+    linode = commands.add_parser("linode").add_subparsers(dest="op", required=True)
+    linode.add_parser("status")
+    linode.add_parser("list")
+    lplan = linode.add_parser("plan")
+    lplan.add_argument("--node")
+    lrender = linode.add_parser("render")
+    lrender.add_argument("label")
+    ldrift = linode.add_parser("drift")
+    ldrift.add_argument("--node")
+    ldrift.add_argument("--skip-ssh", action="store_true")
+    lapply = linode.add_parser("apply")
+    lapply.add_argument("--node")
+    lapply.add_argument("--reason", required=True)
+    lapply.add_argument(
+        "--dry-run", action=argparse.BooleanOptionalAction, default=True
+    )
+    lapply.add_argument("--allow-restart", action="store_true")
+    lapply.add_argument("--force", action="store_true")
+    lapply.add_argument("--fail-fast", action=argparse.BooleanOptionalAction, default=True)
+    lprovision = linode.add_parser("provision")
+    lprovision.add_argument("label")
+    lprovision.add_argument("--profile")
+    lprovision.add_argument("--role")
+    lprovision.add_argument("--lifecycle")
+    lprovision.add_argument("--key")
+    lprovision.add_argument("--reason")
+    lprovision.add_argument(
+        "--dry-run", action=argparse.BooleanOptionalAction, default=True
+    )
+    lprovision.add_argument(
+        "--rollback-on-failure", action=argparse.BooleanOptionalAction, default=True
+    )
+    lreplace = linode.add_parser("replace")
+    lreplace.add_argument("label")
+    lreplace.add_argument("--new-label")
+    lreplace.add_argument("--key")
+    lreplace.add_argument("--reason")
+    lreplace.add_argument("--force-drain", action="store_true")
+    lreplace.add_argument(
+        "--dry-run", action=argparse.BooleanOptionalAction, default=True
+    )
+    lreplace.add_argument(
+        "--rollback-on-failure", action=argparse.BooleanOptionalAction, default=True
+    )
+    ldelete = linode.add_parser("delete")
+    ldelete.add_argument("label")
+    ldelete.add_argument("--reason", default="requested")
+    lscale_eval = linode.add_parser("scale-eval")
+    lscale_eval.add_argument("--queued", type=int, default=0)
+    lscale_eval.add_argument("--running", type=int, default=0)
+    lscale_eval.add_argument("--nodes", type=json.loads)
+    lscale = linode.add_parser("scale-execute")
+    lscale.add_argument("--queued", type=int, default=0)
+    lscale.add_argument("--running", type=int, default=0)
+    lscale.add_argument("--nodes", type=json.loads)
+    lscale.add_argument("--reason", default="autoscale")
     args = vars(parser.parse_args(argv))
     cmd = args.pop("cmd")
     op = args.pop("op", None)
@@ -81,7 +137,49 @@ def main(argv=None):
             conn.close()
     else:
         c = HoustonClient()
-        if cmd != "runpod":
+        if cmd == "linode":
+            if op == "status":
+                result = c.linode_status()
+            elif op == "list":
+                result = c.linode_nodes()
+            elif op == "plan":
+                result = c.linode_plan(data.get("node"))
+            elif op == "render":
+                result = c.linode_render(data.pop("label"))
+            elif op == "drift":
+                result = c.linode_drift(
+                    node=data.pop("node", None),
+                    skip_ssh=data.pop("skip_ssh", False),
+                )
+            elif op == "apply":
+                result = c.linode_apply(data)
+            elif op == "provision":
+                key = data.pop("key", None)
+                result = c.linode_provision(data, key)
+            elif op == "replace":
+                label = data.pop("label")
+                key = data.pop("key", None)
+                result = c.linode_replace(label, data, key)
+            elif op == "delete":
+                label = data.pop("label")
+                result = c.linode_delete(label, data.get("reason", "requested"))
+            elif op == "scale-eval":
+                demand = {
+                    "queued": data.pop("queued", 0),
+                    "running": data.pop("running", 0),
+                }
+                result = c.linode_scale_evaluate(demand, data.pop("nodes", None))
+            else:
+                demand = {
+                    "queued": data.pop("queued", 0),
+                    "running": data.pop("running", 0),
+                }
+                result = c.linode_scale_execute(
+                    demand,
+                    data.pop("reason", "autoscale"),
+                    data.pop("nodes", None),
+                )
+        elif cmd != "runpod":
             result = c.get(cmd, **data)
         elif op == "quarantine":
             result = c.quarantine_pod(**data)

@@ -5,7 +5,7 @@ import time
 import uuid
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 
@@ -76,3 +76,49 @@ class HoustonClient:
         )
 
     report_unhealthy = quarantine_pod
+
+    def linode_status(self):
+        return self.get("linode/status")
+
+    def linode_nodes(self):
+        return self.get("linode/nodes")
+
+    def linode_plan(self, node=None):
+        return self.get("linode/plan", **({"node": node} if node else {}))
+
+    def linode_render(self, label):
+        return self.get(f"linode/nodes/{quote(label, safe='')}/render")
+
+    def linode_drift(self, node=None, skip_ssh=False):
+        body = {"skip_ssh": skip_ssh}
+        if node:
+            body["node"] = node
+        return self.request("linode/drift", body)
+
+    def linode_apply(self, data, key=None):
+        return self.request("linode/apply", data, key)
+
+    def linode_provision(self, data, key=None):
+        return self.request("linode/nodes/provision", data, key)
+
+    def linode_replace(self, label, data, key=None):
+        return self.request(
+            f"linode/nodes/{quote(label, safe='')}/replace", data, key
+        )
+
+    def linode_delete(self, label, reason="requested"):
+        return self.request(
+            f"linode/nodes/{quote(label, safe='')}/delete", {"reason": reason}
+        )
+
+    def linode_scale_evaluate(self, demand, nodes=None):
+        body = {"demand": demand}
+        if nodes is not None:
+            body["nodes"] = nodes
+        return self.request("linode/scale/evaluate", body)
+
+    def linode_scale_execute(self, demand, reason="autoscale", nodes=None):
+        body = {"demand": demand, "reason": reason}
+        if nodes is not None:
+            body["nodes"] = nodes
+        return self.request("linode/scale/execute", body)

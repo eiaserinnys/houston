@@ -15,6 +15,8 @@ class DestroyBasis(StrEnum):
     OWNER = "owner_terminated"
     ROLLBACK = "create_rollback"
     FORCE = "admin_force"
+    REPLACED = "node_replaced"
+    SCALE_DOWN = "idle_reclaim"
 
 
 @dataclass(frozen=True)

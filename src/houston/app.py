@@ -12,7 +12,7 @@ from .core.auth import seed, worker
 from .core.config import load
 from .core.db import connect
 from .core.scheduler import Scheduler
-from .providers.linode.stub import Linode
+from .providers.linode.provider import LinodeProvider
 from .providers.runpod.client import RunPod
 from .providers.runpod.launch import log_provider_error
 from .providers.runpod.pool import Pool
@@ -20,7 +20,7 @@ from .providers.runpod.pool import Pool
 MIN_CLIENT_VERSION = (0, 1, 0)
 
 
-def create_app(config=None, api=None):
+def create_app(config=None, api=None, linode_api=None, linode_transport=None):
     config = config or load()
 
     @asynccontextmanager
@@ -28,7 +28,10 @@ def create_app(config=None, api=None):
         db = connect(config.database)
         seed(db, config.tokens)
         pool = app.state.pool = Pool(db, api or RunPod(), config)
-        providers = [pool, Linode()]
+        linode = app.state.linode = LinodeProvider(
+            db, linode_api, config.linode, transport=linode_transport
+        )
+        providers = [pool, linode]
         for p in providers:
             p.register_routes(app)
         scheduler = app.state.scheduler = Scheduler(providers, db, config)
@@ -40,6 +43,7 @@ def create_app(config=None, api=None):
             task.cancel()
             with suppress(asyncio.CancelledError):
                 await task
+            await linode.close()
             if api is None:
                 await pool.api.http.aclose()
             db.close()

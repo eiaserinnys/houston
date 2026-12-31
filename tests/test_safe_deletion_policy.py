@@ -1,7 +1,20 @@
 import ast
 from pathlib import Path
 
+from houston.core.destroy import DestroyBasis
 from houston.providers.runpod.reaper import evaluate_deletion_basis as basis
+
+
+def test_linode_gate():
+    calls = [
+        p
+        for p in Path("src/houston").rglob("*.py")
+        for n in ast.walk(ast.parse(p.read_text()))
+        if isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "delete_instance"
+    ]
+    assert calls == [Path("src/houston/providers/linode/destroyer.py")]
+    assert DestroyBasis.REPLACED == "node_replaced"
+    assert DestroyBasis.SCALE_DOWN == "idle_reclaim"
 
 
 def test_gate():

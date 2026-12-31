@@ -12,7 +12,8 @@ def test_api(api, monkeypatch, capsys):
         ).status_code
         == 400
     )
-    assert api.get("/v1/linode/status", headers=h).json()["phase"] == 2
+    linode = api.get("/v1/linode/status", headers=h).json()
+    assert linode["phase"] == 2 and linode["configured"] is False
 
     def send(self, req):
         assert req.get_header("X-houston-client-version")
@@ -33,6 +34,11 @@ def test_api(api, monkeypatch, capsys):
         "runpod acquire",
         "runpod list",
         "runpod balance",
+        "linode status",
+        "linode list",
+        "linode plan",
+        "linode drift --skip-ssh",
+        "linode scale-eval --queued 0",
     ]:
         main(cmd.split())
         assert json.loads(capsys.readouterr().out) is not None

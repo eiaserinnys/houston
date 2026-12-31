@@ -1,0 +1,134 @@
+profiles:
+  standard-worker:
+    instance:
+      region: us-east
+      type: g6-standard-2
+      image: linode/debian12
+      backups_enabled: false
+      tags: [worker]
+      hourly_usd: 0.12
+    os:
+      user: worker
+      group: worker
+      packages: [git, curl, ufw]
+      swap_gb: 2
+      tmpdir: /var/tmp/worker
+      ufw_allowed_ports: [22/tcp, 4105/tcp]
+      ipv6_unreachable_prefixes: [2001:db8:10::/48]
+    systemd:
+      service_name: haniel.service
+      working_dir: /home/worker/runner
+      exec_start: /usr/bin/env runner
+      environment:
+        CONTROL_PLANE_URL: https://cp.example.com
+        MAX_CONCURRENT: "4"
+      cgroup:
+        oom_policy: continue
+        memory_max: 13.5G
+        memory_high: 12G
+        memory_swap_max: 2G
+        oom_group: true
+      isolation:
+        control_plane_oom_score_adj: -500
+        worker_child_oom_score_adj: 500
+        child_scope_slice: houston-worker.slice
+        child_slice_memory_max: 10G
+        child_slice_memory_high: 9G
+        session_isolation_mode: enforce
+        protected_processes: [haniel, soul-server]
+    runtimes:
+      python_version: "3.11"
+      python_venv_path: /home/worker/runner/.venv
+      python_pth_file: /home/worker/runner/.venv/lib/python3.11/site-packages/houston.pth
+      python_pth_target: /opt/houston/src
+      python_packages: [pyyaml]
+      extra_binaries: [git]
+    services:
+      required_env_keys:
+        /home/worker/.config/houston/worker.env:
+          - CONTROL_PLANE_URL
+          - HOUSTON_TOKEN
+      required_files:
+        - path: /home/worker/runner/config.yaml
+          kind: file
+          mode: "600"
+      crontabs:
+        - user: worker
+          marker: houston-sync
+          line: "*/5 * * * * /home/worker/runner/sync.sh # houston-sync"
+      runner_config_path: /home/worker/runner/config.yaml
+      required_runner_repos: [houston]
+      required_runner_services: [haniel.service]
+    bindings:
+      control_plane_url: https://cp.example.com
+      pairing_path: /home/worker/.config/houston/pairing.json
+      agent_bindings: [roselin]
+      mcp_bindings:
+        atom: https://atom.example.com
+      common_sync_paths: [rules, skills]
+      max_concurrent: 4
+    healthchecks:
+      systemd_active: [haniel.service]
+      http_local:
+        - url: http://127.0.0.1:4105/health
+          expect_status: 200
+          expect_json:
+            ok: true
+      tcp_local:
+        - 127.0.0.1:4105
+  persistent-worker:
+    instance:
+      region: us-east
+      type: g6-standard-4
+      image: linode/debian12
+      backups_enabled: true
+      tags: [worker, persistent]
+      hourly_usd: 0.24
+    os:
+      user: worker
+      group: worker
+      packages: [git, curl]
+      swap_gb: 4
+      ufw_allowed_ports: [22/tcp, 4105/tcp]
+    systemd:
+      service_name: haniel.service
+      working_dir: /home/worker/runner
+      exec_start: /usr/bin/env runner
+      cgroup:
+        oom_policy: continue
+        memory_max: 20G
+        memory_high: 18G
+        memory_swap_max: 4G
+      isolation:
+        control_plane_oom_score_adj: -500
+        worker_child_oom_score_adj: 500
+        child_scope_slice: houston-worker.slice
+        child_slice_memory_max: 16G
+        child_slice_memory_high: 14G
+        session_isolation_mode: enforce
+        protected_processes: [haniel, soul-server]
+    bindings:
+      control_plane_url: https://cp.example.com
+      max_concurrent: 2
+nodes:
+  - label: worker-01
+    profile: standard-worker
+    role: worker
+    lifecycle: static
+    tags: [pool-a]
+  - label: worker-02
+    profile: standard-worker
+    role: persistent
+    lifecycle: static
+    protected: true
+    instance_id: 100002
+    host: 192.0.2.10
+    overrides:
+      systemd:
+        environment:
+          MAX_CONCURRENT: "8"
+  - label: scratch-01
+    profile: persistent-worker
+    role: ephemeral
+    lifecycle: ephemeral
+    host: 192.0.2.11

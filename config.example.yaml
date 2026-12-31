@@ -13,3 +13,28 @@ runpod:
 tokens: []
 alerts:
   webhook: null
+linode:
+  inventory_path: linode-inventory.yaml
+  api_url: https://api.linode.com/v4
+  token_env: LINODE_TOKEN
+  guardrails:
+    max_nodes: 8
+    max_managed_nodes: 6
+    hourly_limit: 1.0
+    per_node_hourly_limit: 0.25
+    protected_tags: [persistent, protected]
+    protected_ids: []
+    protected_labels: []
+    create_rate_10m: 4
+    create_rate_1h: 8
+  ssh:
+    user: root
+    port: 22
+    strict_host_key_checking: accept-new
+    connect_timeout: 10
+  autoscaling:
+    enabled: false
+    max_ephemeral_nodes: 0
+    idle_reclaim_minutes: 30
+    scale_up_queue_threshold: 4
+    default_ephemeral_profile: null
