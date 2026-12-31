@@ -7,7 +7,7 @@ from ...core.audit import record
 from ...core.db import transaction
 from ...core.destroy import DestroyBasis as B
 from ...core.destroy import DestroyProof
-from .ledger import active, pod
+from .ledger import active, pod, recover
 
 
 def evaluate_deletion_basis(
@@ -16,11 +16,13 @@ def evaluate_deletion_basis(
     if pod["state"] not in ("leased", "idle"):
         return
     snap = provider_snapshot or {}
-    if snap.get("desiredStatus", snap.get("status")) in (
+    if {snap.get("desiredStatus"), snap.get("status")} & {
         "TERMINATED",
         "EXITED",
         "STOPPED",
-    ):
+        "DEAD",
+        "FAILED",
+    }:
         return B.TERMINAL
     stop = snap.get("stopAt")
     if isinstance(stop, str):
@@ -73,6 +75,8 @@ async def destroy(pool, id, basis, actor, now):
 
 async def sweep(pool, snaps, now, observe):
     db = pool.db
+    if not observe:
+        recover(pool, snaps, now)
     count = 0
     for row in db.execute(
         "select id from runpod_pods where state in ('leased','idle','reaping','rollback') order by reaping_at"

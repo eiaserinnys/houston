@@ -1,6 +1,9 @@
 import json
+import uuid
 
 from fastapi import HTTPException
+
+from ...core.db import transaction
 
 
 def replay(db, user, key, payload):
@@ -31,17 +34,54 @@ def pod(db, id):
     return dict(r)
 
 
-def assign(db, id, user, now, minutes, reused, key):
+def forget(db, name):
+    db.execute("delete from runpod_slot_reservations where name=?", (name,))
+    db.execute(
+        "delete from operations where reservation_name=? and result is null", (name,)
+    )
+
+
+def recover(pool, snaps, now):
+    db = pool.db
+    with transaction(db):
+        for name, at in db.execute(
+            "select name,at from runpod_slot_reservations where at<=?", (now - 90,)
+        ).fetchall():
+            for id, snap in snaps.items():
+                if snap.get("name") == name:
+                    db.execute(
+                        "insert into runpod_pods(id,name,state,created,lifetime,rate) values(?,?,'rollback',?,?,?) on conflict(id) do nothing",
+                        (id, name, at, pool.cfg.lifetime, pool.remote[id]),
+                    )
+            forget(db, name)
+
+
+def assign(db, id, user, now, args, reused, key, snap, attempts, ttl):
     p = pod(db, id)
-    expires = min(now + minutes * 60, p["created"] + p["lifetime"] - 300)
+    expires = min(now + args.minutes * 60, p["created"] + p["lifetime"] - 300)
+    lease = str(uuid.uuid4())
     db.execute(
-        "update runpod_pods set state='leased',idle_until=NULL where id=?", (id,)
+        "update runpod_pods set state='leased',idle_until=NULL,idle_ttl_minutes=? where id=?",
+        (ttl, id),
     )
     db.execute(
-        "insert into runpod_leases values(NULL,? ,?,'active',?)",
-        (id, user.token_id, expires),
+        "insert into runpod_leases(pod_id,owner,state,expires_at,lease_id,holder) values(?,?,'active',?,?,?)",
+        (id, user.token_id, expires, lease, args.holder),
     )
-    result = {"pod_id": id, "expires_at": expires, "reused": reused, "mode": p["mode"]}
+    result = {
+        k: p[k]
+        for k in ("id", "name", "pool", "mode", "gpu", "image", "disk_gb", "created")
+    }
+    result.update(
+        pod_id=id,
+        lease_id=lease,
+        expires_at=expires,
+        reused=reused,
+        hourly_usd=p["rate"],
+        watchdog_mode="houston",
+        ssh=snap.get("ssh"),
+        gpu_attempts=attempts,
+    )
     if key:
         db.execute(
             "update operations set result=? where actor=? and key=?",

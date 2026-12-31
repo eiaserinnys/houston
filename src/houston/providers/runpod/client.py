@@ -17,9 +17,13 @@ class RunPod:
 
     async def billing(self):
         balance = await self.read("billing/balance")
-        start = datetime.now(UTC) - timedelta(days=1)
+        end = datetime.now(UTC)
+        start = end - timedelta(days=1)
         usage = await self.read(
-            "billing/pods", startTime=start.isoformat(), bucketSize="hour"
+            "billing/pods",
+            startTime=start.isoformat(),
+            endTime=end.isoformat(),
+            bucketSize="hour",
         )
         return float(balance["balanceAmount"]), float(
             usage["metadata"]["totals"]["totalAmount"]

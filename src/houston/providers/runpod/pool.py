@@ -10,7 +10,8 @@ from ...core.db import transaction
 from ...core.destroy import DestroyBasis as B
 from ...core.guardrails import check
 from .billing import Billing, rate
-from .ledger import active, assign, pod, replay
+from .launch import Launch, classify, rejected
+from .ledger import active, assign, forget, pod, replay
 from .reaper import destroy, evaluate_deletion_basis, sweep
 
 
@@ -49,11 +50,21 @@ class Pool:
         managed = {
             r["id"]: dict(r)
             for r in self.db.execute(
-                "select * from runpod_pods where state not in ('deleted','terminated_externally')"
+                "select p.*,l.holder,l.lease_id,l.expires_at from runpod_pods p left join runpod_leases l on p.id=l.pod_id and l.state='active' where p.state not in ('deleted','terminated_externally')"
             )
         }
         return list(managed.values()) + [
-            {"id": id, "state": "unmanaged", "rate": v}
+            {
+                "id": id,
+                "state": "unmanaged",
+                "gpu": None,
+                "image": None,
+                "holder": None,
+                "lease_id": None,
+                "expires_at": None,
+                "idle_until": None,
+                "rate": v,
+            }
             for id, v in self.remote.items()
             if id not in managed
         ]
@@ -61,6 +72,13 @@ class Pool:
     async def acquire(self, user, args, key, once):
         db, c = self.db, self.cfg
         now = time.time()
+        spec = Launch(c, args)
+        if args.dry_run:
+            return {
+                "dry_run": True,
+                "gpu_candidates": spec.candidates,
+                "hourly_usd": c.hourly + c.disk_hourly,
+            }
         payload = str(once) + args.model_dump_json()
         if prior := replay(db, user, key, payload):
             return prior
@@ -68,88 +86,119 @@ class Pool:
             with transaction(db):
                 for row in db.execute(
                     "select * from runpod_pods where state='idle' and mode='pool' and pool=? and created+lifetime>? order by idle_until",
-                    (args.pool, now + 300),
+                    (args.pool, now + args.minutes * 60 + 300),
                 ):
                     id = row["id"]
-                    if id in self.remote and not evaluate_deletion_basis(
-                        dict(row),
-                        None,
-                        self.snapshots.get(id),
-                        now,
-                        self.started,
-                        c.grace_sec,
+                    if (
+                        spec.matches(row)
+                        and id in self.remote
+                        and not evaluate_deletion_basis(
+                            dict(row),
+                            None,
+                            self.snapshots.get(id),
+                            now,
+                            self.started,
+                            c.grace_sec,
+                        )
                     ):
                         if key:
                             db.execute(
-                                "insert into operations values(?,?,?,NULL)",
-                                (user.token_id, key, payload),
+                                "insert into operations(actor,key,payload,created_at) values(?,?,?,?)",
+                                (user.token_id, key, payload, now),
                             )
-                        return assign(db, id, user, now, args.minutes, True, key)
+                        return assign(
+                            db,
+                            id,
+                            user,
+                            now,
+                            args,
+                            True,
+                            key,
+                            self.snapshots[id],
+                            [],
+                            spec.ttl,
+                        )
         if self.billing.cached is None:
             rows = await self.api.list()
             self.remote.update({p["id"]: rate(p, c) for p in rows})
             self.snapshots.update({p["id"]: p for p in rows})
         await self.billing.refresh(now, self.snapshots.values())
-        name = f"hou-{args.pool}-{int(now)}-{uuid.uuid4().hex[:10]}"
-        with transaction(db):
-            if prior := replay(db, user, key, payload):
-                return prior
-            check(self, now, args.pool)
-            if key:
+        attempts = []
+        candidates = spec.candidates or [None]
+        for index, gpu in enumerate(candidates):
+            now = time.time()
+            name = f"hou-{args.pool}-{int(now)}-{uuid.uuid4().hex[:12]}"
+            with transaction(db):
+                if prior := replay(db, user, key, payload):
+                    return prior
+                check(self, now, args.pool)
+                if key:
+                    db.execute(
+                        "insert into operations(actor,key,payload,created_at,reservation_name) values(?,?,?,?,?)",
+                        (user.token_id, key, payload, now, name),
+                    )
                 db.execute(
-                    "insert into operations values(?,?,?,NULL)",
-                    (user.token_id, key, payload),
+                    "insert into runpod_slot_reservations values(?,?)", (name, now)
                 )
-            db.execute("insert into runpod_slot_reservations values(?,?)", (name, now))
-            record(db, "create", user.name, name, "cold", "intent")
-        try:
-            created = await self.api.create(
-                c.template
-                | {
-                    "name": name,
-                    "stopAt": datetime.fromtimestamp(now + c.lifetime, UTC).isoformat(),
-                }
-            )
-        except httpx.HTTPError as error:
-            record(db, "boot_failed", user.name, name, "provider", "failed")
-            if (
-                isinstance(error, httpx.HTTPStatusError)
-                and 400 <= error.response.status_code < 500
-            ):
+                record(db, "create", user.name, name, "cold", "intent")
+            data = spec.template | {
+                "name": name,
+                "stopAt": datetime.fromtimestamp(now + spec.lifetime, UTC).isoformat(),
+            }
+            if gpu:
+                data["gpuTypeIds"] = [gpu]
+            try:
+                created = await self.api.create(data)
+                attempts.append({"gpu": gpu, "outcome": "ok"})
+                break
+            except httpx.HTTPError as error:
+                kind, status = classify(error)
+                attempts.append({"gpu": gpu, "outcome": kind})
+                retry = kind == "gpu_unavailable" and index + 1 < len(candidates)
                 with transaction(db):
-                    db.execute(
-                        "delete from runpod_slot_reservations where name=?", (name,)
-                    )
-                    db.execute(
-                        "delete from operations where actor=? and key=?",
-                        (user.token_id, key),
-                    )
-            raise
+                    record(db, "create", user.name, name, kind, "failed")
+                    if (
+                        isinstance(error, httpx.HTTPStatusError)
+                        and 400 <= error.response.status_code < 500
+                    ):
+                        forget(db, name)
+                    elif retry:
+                        db.execute(
+                            "delete from operations where reservation_name=? and result is null",
+                            (name,),
+                        )
+                if not retry:
+                    raise rejected(kind, status, attempts) from error
         id = created["id"]
         price = rate(created, c)
         self.remote[id] = price
         self.snapshots[id] = created
         with transaction(db):
-            db.execute("delete from runpod_slot_reservations where name=?", (name,))
             db.execute(
-                "insert into runpod_pods values(?,?,'rollback',?,?,?,?,?,NULL,NULL,?,NULL,NULL)",
+                "insert into runpod_pods(id,name,state,mode,pool,created,lifetime,boot_deadline_epoch,rate,gpu,image,disk_gb,idle_ttl_minutes) values(?,?,'rollback',?,?,?,?,?,?,?,?,?,?)",
                 (
                     id,
                     name,
                     "oneshot" if once else "pool",
                     args.pool,
                     now,
-                    c.lifetime,
+                    spec.lifetime,
                     now + c.boot_seconds,
                     price,
+                    gpu,
+                    spec.image,
+                    spec.disk,
+                    spec.ttl,
                 ),
             )
             record(db, "create", user.name, id, "cold")
-            if price <= c.hourly_limit and sum(self.remote.values()) <= c.burn_limit:
-                return assign(db, id, user, now, args.minutes, False, key)
-            db.execute(
-                "delete from operations where actor=? and key=?", (user.token_id, key)
-            )
+            if price <= spec.cap and sum(self.remote.values()) <= c.burn_limit:
+                result = assign(
+                    db, id, user, now, args, False, key, created, attempts, spec.ttl
+                )
+                forget(db, name)
+                return result
+            forget(db, name)
         await destroy(self, id, B.ROLLBACK, user.name, time.time())
         raise HTTPException(429, "budget")
 
@@ -164,6 +213,8 @@ class Pool:
             raise HTTPException(403, "shared_pool_protected")
         if not admin and (not lease or lease["owner"] != user.token_id):
             raise HTTPException(403, "forbidden")
+        if args.lease_id and (not lease or args.lease_id != lease["lease_id"]):
+            raise HTTPException(409, "lease_mismatch")
         if op == "delete":
             if p["state"] not in ("idle", "leased"):
                 raise HTTPException(409, "inactive")
@@ -188,16 +239,30 @@ class Pool:
                 (expiry, lease["id"]),
             )
             return {"expires_at": expiry}
+        release = {
+            "lease_id": lease["lease_id"],
+            "watchdog_mode": "houston",
+            "idle_expires_at": None,
+        }
         blocked = args.terminate and shared and not admin
         if p["mode"] == "oneshot" or (args.terminate and not blocked):
             await destroy(self, id, B.OWNER, user.name, now)
-            return {"deleted": True}
+            return release | {"deleted": True}
+        idle_until = (
+            now
+            + (args.idle_ttl_minutes or p["idle_ttl_minutes"] or c.idle_ttl_minutes)
+            * 60
+        )
         with transaction(db):
             db.execute(
                 "update runpod_leases set state='released' where id=?", (lease["id"],)
             )
             db.execute(
                 "update runpod_pods set state='idle',idle_until=? where id=?",
-                (now + c.idle_ttl_minutes * 60, id),
+                (idle_until, id),
             )
-        return {"state": "idle", "terminate_blocked": blocked}
+        return release | {
+            "idle_expires_at": idle_until,
+            "state": "idle",
+            "terminate_blocked": blocked,
+        }

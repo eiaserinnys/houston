@@ -1,6 +1,6 @@
 # Architecture
 
-One event loop owns a WAL ledger. A short immediate transaction claims an idle pod or reserves capacity and an operation key. Remote calls run outside transactions. Ambiguous create failures retain the reservation and operation to prevent duplicate spending. Check provider inventory and audit before offline reconciliation. Unknown resources consume capacity and stay unmanaged.
+One event loop owns a WAL ledger. A short immediate transaction claims an idle pod or reserves capacity and an operation key. Remote calls run outside transactions. Ambiguous create failures retain the reservation and operation to prevent duplicate spending. After 90 seconds a successful inventory sweep releases stale reservations and rolls back exact name matches through the reaper. Unknown resources consume capacity and stay unmanaged.
 
 Only the reaper submits deletion after recording intent. Terminal status, stop time plus a minute, idle or lease expiration, maximum age and unobserved boot timeout are automatic grounds. Expired leases stay exclusive through restart grace and never return to idle automatically. Explicit owner termination, admin action and creation rollback are separate decisions. The first cycle and clock jumps suppress automatic destruction.
 

@@ -8,7 +8,7 @@ from ...core.audit import record
 from ...core.auth import admin, worker
 from ...core.destroy import DestroyBasis as B
 from .ledger import active, pod
-from .reaper import destroy
+from .reaper import destroy, evaluate_deletion_basis
 
 
 class Input(BaseModel, extra="forbid"):
@@ -17,6 +17,17 @@ class Input(BaseModel, extra="forbid"):
     minutes: int = Field(default=30, gt=0)
     terminate: bool = False
     all: bool = False
+    gpu: str | None = None
+    gpu_fallbacks: list[str] = []
+    image: str | None = None
+    disk_gb: int | None = Field(None, gt=0)
+    hourly_usd: float | None = Field(None, gt=0)
+    idle_ttl_minutes: int | None = Field(None, gt=0)
+    max_lifetime_minutes: int | None = Field(None, gt=5)
+    holder: str | None = None
+    ssh_public_key: str | None = None
+    dry_run: bool = False
+    lease_id: str | None = None
 
 
 def register(app, pool):
@@ -54,16 +65,33 @@ def register(app, pool):
 
     @app.post(prefix + "cleanup")
     async def cleanup(args: Input, user=Depends(admin)):
-        ids = [
-            p["id"]
-            for p in pool.inventory()
-            if p["state"] == "idle" or (args.all and p["state"] == "leased")
-        ]
-        for id in ids[:3]:
+        count = remaining = 0
+        for item in pool.inventory():
+            if item["state"] not in ("idle", "leased"):
+                continue
+            id = item["id"]
             p = pod(pool.db, id)
-            if p["state"] == "idle" or args.all:
-                await destroy(pool, id, B.FORCE, user.name, time.time())
-        return {"remaining": len(ids[3:])}
+            now = time.time()
+            basis = (
+                B.FORCE
+                if args.all
+                else evaluate_deletion_basis(
+                    p,
+                    active(pool.db, id),
+                    pool.snapshots.get(id),
+                    now,
+                    pool.started,
+                    pool.cfg.grace_sec,
+                )
+            )
+            if not basis:
+                continue
+            if count >= 3:
+                remaining += 1
+            else:
+                await destroy(pool, id, basis, user.name, now)
+                count += 1
+        return {"remaining": remaining}
 
     @app.post(prefix + "{op}")
     async def change(

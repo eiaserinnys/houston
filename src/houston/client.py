@@ -28,7 +28,12 @@ class HoustonClient:
             with urlopen(req, timeout=45) as response:
                 return json.load(response)
         except HTTPError as e:
-            raise HoustonAPIError(e.code, json.load(e)) from e
+            raw = e.read().decode("utf-8", errors="replace")
+            try:
+                body = json.loads(raw)
+            except json.JSONDecodeError:
+                body = {"detail": raw}
+            raise HoustonAPIError(e.code, body) from e
 
     def request(self, path, data=None, key=None):
         headers = {

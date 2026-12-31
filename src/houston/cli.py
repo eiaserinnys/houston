@@ -41,6 +41,15 @@ def main(argv=None):
         if name in ["acquire", "create"]:
             p.add_argument("--pool")
             p.add_argument("--key")
+            for flag in ("gpu", "image", "holder", "ssh-public-key"):
+                p.add_argument("--" + flag)
+            for flag in ("disk-gb", "idle-ttl-minutes", "max-lifetime-minutes"):
+                p.add_argument("--" + flag, type=int)
+            p.add_argument("--hourly-usd", type=float)
+            p.add_argument("--gpu-fallbacks", type=lambda s: s.split(","))
+            p.add_argument("--dry-run", action="store_true")
+        if name in ("release", "renew", "ssh-ready", "delete"):
+            p.add_argument("--lease-id")
         if name == "acquire":
             p.add_argument("--wait", type=int)
         if name == "release":

@@ -3,7 +3,13 @@ from fastapi import HTTPException
 
 def capacity(reason):
     raise HTTPException(
-        409, {"failure_kind": reason, "retryable": True, "retry_after_sec": 5}
+        409,
+        {
+            "detail": reason,
+            "failure_kind": reason,
+            "retryable": True,
+            "retry_after_sec": 5,
+        },
     )
 
 

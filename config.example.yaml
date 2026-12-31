@@ -1,7 +1,11 @@
 database: houston.sqlite
 runpod:
   template:
-    image: replace-me
+    imageName: replace-me
+    gpuTypeIds: ["replace-me"]
+    containerDiskInGb: 40
+    supportPublicIp: true
+    env: {PUBLIC_KEY: "replace-me"}
     ports: ["22/tcp"]
   hourly: 1.0
   disk_hourly: 0.02

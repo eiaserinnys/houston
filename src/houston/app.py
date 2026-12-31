@@ -8,7 +8,7 @@ from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 
 from .core.audit import query
-from .core.auth import admin, seed, worker
+from .core.auth import seed, worker
 from .core.config import load
 from .core.db import connect
 from .core.scheduler import Scheduler
@@ -96,7 +96,7 @@ def create_app(config=None, api=None):
         actor: str | None = None,
         since: float = 0,
         limit: int = 100,
-        user=Depends(admin),
+        user=Depends(worker),
     ):
         return query(
             app.state.pool.db, provider, action, resource_id, actor, since, limit
