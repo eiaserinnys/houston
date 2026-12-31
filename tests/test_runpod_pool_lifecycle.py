@@ -54,3 +54,21 @@ def test_once(api):
     p = api.call("create").json()["pod_id"]
     assert api.call("acquire").json()["pod_id"] != p
     assert api.call("delete", pod_id=p).is_success
+
+
+def test_admin_shared_release_keeps_idle(api):
+    p = api.call("acquire", "admin").json()["pod_id"]
+    r = api.call("release", "admin", pod_id=p, terminate=True)
+    assert r.json()["terminate_blocked"]
+    row = api.pool.db.execute(
+        "select state from runpod_pods where id=?", (p,)
+    ).fetchone()
+    assert row[0] == "idle"
+    assert not api.f.deleted
+    assert api.call("acquire").json()["pod_id"] == p
+
+
+def test_admin_dedicated_release_deletes(api):
+    p = api.call("acquire", "admin", pool="dedicated").json()["pod_id"]
+    r = api.call("release", "admin", pod_id=p, terminate=True)
+    assert r.json()["deleted"] and api.f.deleted == [p]
