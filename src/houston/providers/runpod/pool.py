@@ -268,7 +268,7 @@ class Pool:
             "watchdog_mode": "houston",
             "idle_expires_at": None,
         }
-        blocked = args.terminate and shared and not admin
+        blocked = args.terminate and shared
         if p["mode"] == "oneshot" or (args.terminate and not blocked):
             await destroy(self, id, B.OWNER, user.name, now)
             return release | {"deleted": True}
