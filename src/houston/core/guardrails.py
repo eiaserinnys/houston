@@ -13,6 +13,15 @@ def capacity(reason):
     )
 
 
+def evict_idle(rows, slots, over):
+    if over or slots or any(r["state"] in ("reaping", "rollback") for r in rows):
+        return None
+    idle = [r for r in rows if r["state"] == "idle" and r["quarantined_at"] is None]
+    if not idle:
+        return None
+    return min(idle, key=lambda r: r["idle_until"])["id"]
+
+
 def check(pool, now, group):
     db, c = pool.db, pool.cfg
     rows = db.execute(
@@ -20,8 +29,13 @@ def check(pool, now, group):
     ).fetchall()
     slots = db.execute("select name from runpod_slot_reservations").fetchall()
     ids = {r["id"] for r in rows}
-    if len(ids | pool.remote.keys()) + len(slots) >= c.max_pods:
-        capacity("account_limit")
+    total = len(ids | pool.remote.keys()) + len(slots)
+    evict = None
+    if total >= c.max_pods:
+        evict = evict_idle(rows, slots, total > c.max_pods)
+        if evict is None:
+            capacity("account_limit")
+        rows = [r for r in rows if r["id"] != evict]
     if (
         sum(r["pool"] == group for r in rows)
         + sum(r["name"].startswith(f"hou-{group}-") for r in slots)
@@ -50,6 +64,7 @@ def check(pool, now, group):
         or burn + price * (1 + len(slots)) > c.burn_limit
     ):
         raise HTTPException(429, "budget")
+    return evict
 
 
 def check_rate(db, now):
