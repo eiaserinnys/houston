@@ -1,0 +1,10 @@
+database: houston.sqlite
+runpod:
+  template:
+    image: replace-me
+    ports: ["22/tcp"]
+  hourly: 1.0
+  disk_hourly: 0.02
+tokens: []
+alerts:
+  webhook: null

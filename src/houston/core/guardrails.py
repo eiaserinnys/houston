@@ -1,0 +1,55 @@
+from fastapi import HTTPException
+
+
+def capacity(reason):
+    raise HTTPException(
+        409, {"failure_kind": reason, "retryable": True, "retry_after_sec": 5}
+    )
+
+
+def check(pool, now, group):
+    db, c = pool.db, pool.cfg
+    rows = db.execute(
+        "select * from runpod_pods where state not in ('deleted','terminated_externally')"
+    ).fetchall()
+    slots = db.execute("select name from runpod_slot_reservations").fetchall()
+    ids = {r["id"] for r in rows}
+    if len(ids | pool.remote.keys()) + len(slots) >= c.max_pods:
+        capacity("account_limit")
+    if (
+        sum(r["pool"] == group for r in rows)
+        + sum(r["name"].startswith(f"hou-{group}-") for r in slots)
+        >= c.pool_limit
+        or len(slots) >= c.parallel
+    ):
+        capacity("pool_limit")
+    for seconds, limit in [(600, 10), (3600, 15)]:
+        if (
+            db.execute(
+                "select count(*) from audit_events where action='create' and outcome='intent' and at>=?",
+                (now - seconds,),
+            ).fetchone()[0]
+            >= limit
+        ):
+            raise HTTPException(429, "rate")
+    recent = db.execute(
+        "select action,at from audit_events where action in ('boot_failed','boot_ready') order by id desc limit 3"
+    ).fetchall()
+    if (
+        len(recent) == 3
+        and all(r[0] == "boot_failed" for r in recent)
+        and recent[0][1] > now - 600
+    ):
+        raise HTTPException(429, "breaker")
+    b = pool.billing.snapshot
+    price = c.hourly + c.disk_hourly
+    burn = sum(r["rate"] for r in rows) + sum(
+        v for k, v in pool.remote.items() if k not in ids
+    )
+    if (
+        b["balance"] < c.floor
+        or b["spend_24h"] >= c.daily_limit
+        or price > c.hourly_limit
+        or burn + price * (1 + len(slots)) > c.burn_limit
+    ):
+        raise HTTPException(429, "budget")

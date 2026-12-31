@@ -1,15 +1,22 @@
-# houston
+# Houston
 
-Centralized cloud compute & GPU pool manager for RunPod and Linode.
+Single-process RunPod lease manager. Python 3.11+ for the server.
+Copy config.example.yaml to config.yaml and supply the launch template, conservative hourly quote and disk rate. Export the server settings from .env.example with the provider REST v2 base URL and key. Use a private, persistent database location. Bind locally behind a TLS proxy.
 
-## Status
+```sh
+pip install -e '.[dev]'
+houston token create worker-1 --role worker
+houston serve --host 127.0.0.1 --port 8000
+```
 
-Early development. No usable release yet.
+On workers copy only the package initializer, client.py and cli.py into a houston directory on the Python 3.10+ import path. Set HOUSTON_URL and HOUSTON_TOKEN or store url and token in ~/.config/houston/client.json with owner-only permissions.
 
-## Security
+```sh
+python -m houston.cli runpod acquire --wait 120
+python -m houston.cli runpod status POD_ID
+python -m houston.cli runpod ssh-ready POD_ID
+python -m houston.cli runpod renew POD_ID
+python -m houston.cli runpod release POD_ID
+```
 
-This is a public repository. Never commit API keys, SSH keys, account identifiers, hostnames, IP addresses or other deployment-specific values. Keep local settings in untracked files such as `.env`.
-
-## License
-
-[MIT](LICENSE)
+Report readiness only after connecting. Use a unique key per acquisition and reuse it for transport retries. Local token create prints the only plaintext copy. Use token list and token revoke NAME locally. Admin tokens permit audit, cleanup and forced deletion. See [architecture](docs/architecture.md).

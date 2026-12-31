@@ -1,0 +1,9 @@
+from typing import Protocol
+
+
+class ProviderProtocol(Protocol):
+    name: str
+
+    def register_routes(self, app): ...
+    async def reconcile_tick(self, observe_only: bool): ...
+    def spend_snapshot(self): ...

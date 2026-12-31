@@ -40,3 +40,7 @@ id_ed25519*
 .idea/
 .vscode/
 .DS_Store
+
+config.yaml
+*.sqlite*
+!.env.example

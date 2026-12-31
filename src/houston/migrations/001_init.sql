@@ -1,0 +1,11 @@
+CREATE TABLE api_tokens(token_id TEXT PRIMARY KEY,name TEXT UNIQUE,role TEXT,digest TEXT UNIQUE,enabled INTEGER);
+CREATE TABLE audit_events(id INTEGER PRIMARY KEY,at REAL,provider TEXT,action TEXT,resource_id TEXT,actor TEXT,reason TEXT,outcome TEXT);
+CREATE TRIGGER immutable_update BEFORE UPDATE ON audit_events BEGIN SELECT RAISE(ABORT,'immutable'); END;
+CREATE TRIGGER immutable_delete BEFORE DELETE ON audit_events BEGIN SELECT RAISE(ABORT,'immutable'); END;
+CREATE TABLE operations(actor TEXT,key TEXT,payload TEXT,result TEXT,PRIMARY KEY(actor,key));
+CREATE TABLE alert_states(alert_key TEXT PRIMARY KEY,severity INTEGER,last_fired_at REAL,active INTEGER);
+CREATE TABLE billing_snapshots(at REAL PRIMARY KEY,balance REAL,burn REAL);
+CREATE TABLE runpod_pods(id TEXT PRIMARY KEY,name TEXT,state TEXT,mode TEXT,pool TEXT,created REAL,lifetime REAL,boot_deadline_epoch REAL,ssh_observed_at REAL,idle_until REAL,rate REAL,reaping_at REAL,basis TEXT);
+CREATE TABLE runpod_leases(id INTEGER PRIMARY KEY,pod_id TEXT,owner TEXT,state TEXT,expires_at REAL);
+CREATE UNIQUE INDEX idx_runpod_active_lease ON runpod_leases(pod_id) WHERE state='active';
+CREATE TABLE runpod_slot_reservations(name TEXT PRIMARY KEY,at REAL);
