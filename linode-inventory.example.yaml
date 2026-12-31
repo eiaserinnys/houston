@@ -15,6 +15,7 @@ profiles:
       tmpdir: /var/tmp/worker
       ufw_allowed_ports: [22/tcp, 4105/tcp]
       ipv6_unreachable_prefixes: [2001:db8:10::/48]
+      ipv4_prefer_description: Prefer IPv4 by blackholing selected IPv6 prefixes
     systemd:
       service_name: haniel.service
       working_dir: /home/worker/runner
@@ -34,6 +35,7 @@ profiles:
         child_scope_slice: houston-worker.slice
         child_slice_memory_max: 10G
         child_slice_memory_high: 9G
+        child_slice_memory_swap_max: 1G
         session_isolation_mode: enforce
         protected_processes: [haniel, soul-server]
     runtimes:
@@ -115,12 +117,14 @@ nodes:
     profile: standard-worker
     role: worker
     lifecycle: static
+    ssh_enabled: true
     tags: [pool-a]
   - label: worker-02
     profile: standard-worker
     role: persistent
     lifecycle: static
     protected: true
+    ssh_enabled: false
     instance_id: 100002
     host: 192.0.2.10
     overrides:

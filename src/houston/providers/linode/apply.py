@@ -170,6 +170,36 @@ def _classify(drifts):
 
 async def _apply_one(provider, spec, args, user, now):
     db = provider.db
+    if not spec.ssh_enabled:
+        collected = await collect_node_drift(provider, spec, skip_ssh=True)
+        drifts = collected["drifts"]
+        node = {
+            "label": spec.label,
+            "status": "skipped_ssh_disabled",
+            "drifts": drifts,
+            "planned": [],
+            "applied": [],
+            "skipped": [
+                {
+                    "field": drift["field"],
+                    "severity": drift["severity"],
+                    "reason": "ssh_disabled",
+                }
+                for drift in drifts
+            ],
+            "active_workload_detected": False,
+            "health_failures": [],
+        }
+        record(
+            db,
+            "apply",
+            user.name,
+            spec.label,
+            args.reason,
+            "skipped_ssh_disabled",
+            "linode",
+        )
+        return node, False
     live = await provider.find_instance(spec)
     collected = await collect_node_drift(provider, spec)
     drifts = collected["drifts"]

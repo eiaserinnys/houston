@@ -1,3 +1,5 @@
+import importlib.metadata
+import importlib.util
 import inspect
 import json
 import textwrap
@@ -58,7 +60,36 @@ def parse_runner_names(text, section):
     return names
 
 
+def python_package_present(pkg):
+    mapping = {
+        "pillow": "PIL",
+        "pyyaml": "yaml",
+        "beautifulsoup4": "bs4",
+        "opencv-python-headless": "cv2",
+        "opencv-python": "cv2",
+        "scikit-learn": "sklearn",
+        "pyjwt": "jwt",
+    }
+    names = [pkg]
+    mapped = mapping.get(pkg.lower())
+    if mapped and mapped not in names:
+        names.append(mapped)
+    for name in names:
+        try:
+            found = importlib.util.find_spec(name) is not None
+        except (ImportError, ValueError):
+            found = False
+        if found:
+            return True
+    try:
+        importlib.metadata.distribution(pkg)
+        return True
+    except (importlib.metadata.PackageNotFoundError, ValueError):
+        return False
+
+
 SNAPSHOT_PY = r'''
+import importlib.metadata
 import importlib.util
 import json
 import os
@@ -70,6 +101,7 @@ import urllib.request
 
 PARAMS = json.loads(__PARAMS_JSON__)
 __RUNNER_PARSE__
+__PACKAGE_PRESENT__
 
 
 def sh(*args):
@@ -125,10 +157,18 @@ def snapshot():
             if name.endswith(".conf"):
                 drop_ins[name] = read_text(os.path.join(drop_dir, name))
     slice_name = PARAMS["slice"]
-    slice_data = {"name": slice_name or "", "MemoryMax": "infinity", "MemoryHigh": "infinity"}
+    slice_data = {
+        "name": slice_name or "",
+        "MemoryMax": "infinity",
+        "MemoryHigh": "infinity",
+        "MemorySwapMax": "infinity",
+    }
     if slice_name:
         slice_data["MemoryMax"] = norm_bytes(prop(slice_name, "MemoryMax")) or "infinity"
         slice_data["MemoryHigh"] = norm_bytes(prop(slice_name, "MemoryHigh")) or "infinity"
+        slice_data["MemorySwapMax"] = (
+            norm_bytes(prop(slice_name, "MemorySwapMax")) or "infinity"
+        )
     prefer = PARAMS["ipv4_unit"]
     prefer_exists = os.path.exists(prefer)
     routes = []
@@ -184,10 +224,7 @@ def snapshot():
     pnpm_version = sh("pnpm", "--version")
     packages = {}
     for pkg in PARAMS["python_packages"]:
-        try:
-            packages[pkg] = importlib.util.find_spec(pkg) is not None
-        except Exception:
-            packages[pkg] = False
+        packages[pkg] = python_package_present(pkg)
     health_systemd = {u: sh("systemctl", "is-active", u) == "active" for u in PARAMS["health_systemd"]}
     health_http = {}
     for check in PARAMS["health_http"]:
@@ -340,7 +377,10 @@ def snapshot_params(spec):
 def snapshot_script(spec):
     params = json.dumps(snapshot_params(spec))
     parser = textwrap.dedent(inspect.getsource(parse_runner_names)).strip()
-    body = SNAPSHOT_PY.replace("__RUNNER_PARSE__", parser).replace(
-        "__PARAMS_JSON__", repr(params)
+    package_present = textwrap.dedent(inspect.getsource(python_package_present)).strip()
+    body = (
+        SNAPSHOT_PY.replace("__RUNNER_PARSE__", parser)
+        .replace("__PACKAGE_PRESENT__", package_present)
+        .replace("__PARAMS_JSON__", repr(params))
     )
     return "python3 - <<'HOUSTON_SNAPSHOT_PY'\n" + body.strip() + "\nHOUSTON_SNAPSHOT_PY\n"

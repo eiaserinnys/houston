@@ -212,6 +212,7 @@ def _restart_drift(spec, snapshot, drifts):
     if iso.child_scope_slice:
         expected_max = iso.child_slice_memory_max or "infinity"
         expected_high = iso.child_slice_memory_high or "infinity"
+        expected_swap = iso.child_slice_memory_swap_max or "infinity"
         if not _memory_equal(expected_max, slice_unit.get("MemoryMax")):
             drifts.append(
                 _drift(
@@ -227,6 +228,15 @@ def _restart_drift(spec, snapshot, drifts):
                     "child_slice:MemoryHigh",
                     expected_high,
                     slice_unit.get("MemoryHigh"),
+                    RESTART,
+                )
+            )
+        if not _memory_equal(expected_swap, slice_unit.get("MemorySwapMax")):
+            drifts.append(
+                _drift(
+                    "child_slice:MemorySwapMax",
+                    expected_swap,
+                    slice_unit.get("MemorySwapMax"),
                     RESTART,
                 )
             )
@@ -367,7 +377,12 @@ async def collect_node_drift(provider, spec, skip_ssh=False):
         "active_workload_detected": False,
         "drifts": [],
     }
-    if live is None or live.get("status") != "running" or skip_ssh:
+    if (
+        live is None
+        or live.get("status") != "running"
+        or skip_ssh
+        or not spec.ssh_enabled
+    ):
         result["drifts"] = evaluate_drift(spec, live, None)
         return result
     target = spec.model_copy(update={"host": host, "instance_id": live.get("id")})

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import secrets
 import sqlite3
 import time
 
@@ -141,15 +142,26 @@ async def _wait_ssh(provider, target):
         try:
             await provider.transport.run(target, "true\n")
             return
-        except TransportError:
+        except TransportError as error:
             if time.monotonic() >= deadline:
-                raise
+                raise EnrollmentError("ssh_wait", target.instance_id) from error
             await asyncio.sleep(provider.poll_interval)
 
 
 async def _verify_health(provider, spec, target):
     health = spec.healthchecks
-    if not (health.systemd_active or health.http_local or health.tcp_local):
+    route_checks = list(
+        dict.fromkeys(
+            list(health.routes_v6_unreachable)
+            + list(spec.os.ipv6_unreachable_prefixes)
+        )
+    )
+    if not (
+        health.systemd_active
+        or health.http_local
+        or health.tcp_local
+        or route_checks
+    ):
         return
     raw = await provider.transport.run(target, snapshot_script(spec))
     try:
@@ -164,8 +176,23 @@ async def _verify_health(provider, spec, target):
         "backups_enabled": spec.instance.backups_enabled,
     }
     failures = health_failures(spec, healthy_live, snapshot)
+    routes = set(snapshot.get("ipv6_unreachable_routes") or [])
+    for prefix in route_checks:
+        if prefix not in routes:
+            failures.append(
+                {
+                    "field": f"health:route_v6_unreachable:{prefix}",
+                    "expected": True,
+                    "actual": False,
+                    "severity": "restart_required",
+                }
+            )
     if failures:
         raise EnrollmentError("health", target.instance_id)
+
+
+def _root_password():
+    return secrets.token_urlsafe(24) + "Aa1!"
 
 
 async def _create_instance(provider, spec, user, reason, now):
@@ -179,6 +206,8 @@ async def _create_instance(provider, spec, user, reason, now):
         "tags": list(spec.tags),
         "backups_enabled": spec.instance.backups_enabled,
     }
+    if spec.instance.image:
+        payload["root_pass"] = _root_password()
     if spec.instance.authorized_keys:
         payload["authorized_keys"] = list(spec.instance.authorized_keys)
     try:

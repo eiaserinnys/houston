@@ -23,6 +23,8 @@ def _service_unit(spec):
         "",
         "[Service]",
         "Type=simple",
+        f"User={spec.os.user}",
+        f"Group={spec.os.group}",
         f"WorkingDirectory={spec.systemd.working_dir}",
         f"ExecStart={spec.systemd.exec_start}",
         "KillMode=mixed",
@@ -90,6 +92,8 @@ def _child_slice_unit(spec):
         lines.append(f"MemoryMax={iso.child_slice_memory_max}")
     if iso.child_slice_memory_high:
         lines.append(f"MemoryHigh={iso.child_slice_memory_high}")
+    if iso.child_slice_memory_swap_max:
+        lines.append(f"MemorySwapMax={iso.child_slice_memory_swap_max}")
     lines.append("")
     return "\n".join(lines)
 
@@ -99,7 +103,7 @@ def _ipv4_prefer_unit(spec):
         return None
     lines = [
         "[Unit]",
-        "Description=Prefer IPv4 by blackholing selected IPv6 prefixes",
+        f"Description={spec.os.ipv4_prefer_description}",
         "After=network-online.target",
         "Wants=network-online.target",
         "",
@@ -109,6 +113,10 @@ def _ipv4_prefer_unit(spec):
     ]
     for prefix in spec.os.ipv6_unreachable_prefixes:
         lines.append(f"ExecStart=/usr/sbin/ip -6 route replace unreachable {prefix}")
+    for prefix in spec.os.ipv6_unreachable_prefixes:
+        lines.append(
+            f"ExecStop=-/usr/sbin/ip -6 route del unreachable {prefix}"
+        )
     lines += ["", "[Install]", "WantedBy=multi-user.target", ""]
     return "\n".join(lines)
 
@@ -184,8 +192,9 @@ def _write_bootstrap(spec):
     if runtime.extra_binaries:
         parts.append("")
     if runtime.python_venv_path:
+        venv_python = q(runtime.python_venv_path + "/bin/python")
         parts += [
-            f"{q(runtime.python_venv_path + '/bin/python')} -m venv {q(runtime.python_venv_path)} 2>/dev/null || true",
+            f"if [ ! -x {venv_python} ]; then python3 -m venv {q(runtime.python_venv_path)}; fi",
             "",
         ]
     if runtime.python_pth_file:

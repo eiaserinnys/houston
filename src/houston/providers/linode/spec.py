@@ -26,6 +26,9 @@ class OsSpec(Strict):
     tmpdir: str = "/var/tmp/worker"
     tmpfiles_path: str | None = None
     ipv4_prefer_unit: str = "ipv4-prefer.service"
+    ipv4_prefer_description: str = (
+        "Prefer IPv4 by blackholing selected IPv6 prefixes"
+    )
     ufw_allowed_ports: list[str] = Field(default_factory=list)
     ipv6_unreachable_prefixes: list[str] = Field(default_factory=list)
     mask_tmp_mount: bool = True
@@ -49,6 +52,7 @@ class IsolationPolicy(Strict):
     child_scope_slice: str | None = None
     child_slice_memory_max: str | None = None
     child_slice_memory_high: str | None = None
+    child_slice_memory_swap_max: str | None = None
     session_isolation_mode: str | None = None
     protected_processes: list[str] = Field(default_factory=list)
 
@@ -139,6 +143,7 @@ class NodeSpec(Strict):
     instance_id: int | None = None
     host: str | None = None
     ssh_alias: str | None = None
+    ssh_enabled: bool | None = None
     overrides: dict = Field(default_factory=dict)
 
 
@@ -152,6 +157,7 @@ class ResolvedNodeSpec(NodeProfileSpec):
     instance_id: int | None = None
     host: str | None = None
     ssh_alias: str | None = None
+    ssh_enabled: bool = True
 
 
 def deep_merge(base, override):
@@ -185,6 +191,11 @@ class LinodeInventory(Strict):
         merged = deep_merge(profile.model_dump(), node.overrides)
         resolved = NodeProfileSpec.model_validate(merged)
         tags = dedupe(resolved.instance.tags + node.tags)
+        ssh_enabled = (
+            node.ssh_enabled
+            if node.ssh_enabled is not None
+            else node.role != "persistent"
+        )
         return ResolvedNodeSpec(
             **resolved.model_dump(),
             label=node.label,
@@ -196,17 +207,21 @@ class LinodeInventory(Strict):
             instance_id=node.instance_id,
             host=node.host,
             ssh_alias=node.ssh_alias,
+            ssh_enabled=ssh_enabled,
         )
 
     def resolve_target(self, label, profile=None, role=None, lifecycle=None):
-        if self.find(label) is not None:
+        node = self.find(label)
+        if node is not None:
             spec = self.resolve_node(label)
-            return spec.model_copy(
-                update={
-                    "role": role or spec.role,
-                    "lifecycle": lifecycle or spec.lifecycle,
-                }
-            )
+            resolved_role = role or spec.role
+            updates = {
+                "role": resolved_role,
+                "lifecycle": lifecycle or spec.lifecycle,
+            }
+            if role and node.ssh_enabled is None:
+                updates["ssh_enabled"] = resolved_role != "persistent"
+            return spec.model_copy(update=updates)
         if profile is None:
             raise KeyError(label)
         if profile not in self.profiles:
@@ -221,6 +236,7 @@ class LinodeInventory(Strict):
             lifecycle=lifecycle or ("ephemeral" if resolved_role == "ephemeral" else "static"),
             protected=False,
             tags=dedupe(base.instance.tags),
+            ssh_enabled=resolved_role != "persistent",
         )
 
 

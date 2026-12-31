@@ -1,3 +1,4 @@
+import copy
 import subprocess
 
 import pytest
@@ -264,3 +265,87 @@ def test_bootstrap_and_plan(tmp_path):
     assert plan["common_sync_paths"] == ["rules", "skills"]
     assert plan["max_concurrent"] == 6
     assert plan["healthchecks"]["systemd_active"] == ["haniel.service"]
+
+
+def test_ssh_enabled_defaults_to_role_and_honours_override():
+    inv = LinodeInventory.model_validate(
+        {
+            "profiles": {"standard": PROFILE},
+            "nodes": [
+                {"label": "worker-01", "profile": "standard"},
+                {
+                    "label": "persistent-01",
+                    "profile": "standard",
+                    "role": "persistent",
+                },
+                {
+                    "label": "persistent-ssh-01",
+                    "profile": "standard",
+                    "role": "persistent",
+                    "ssh_enabled": True,
+                },
+                {
+                    "label": "worker-nossh-01",
+                    "profile": "standard",
+                    "ssh_enabled": False,
+                },
+            ],
+        }
+    )
+    assert inv.resolve_node("worker-01").ssh_enabled is True
+    assert inv.resolve_node("persistent-01").ssh_enabled is False
+    assert inv.resolve_node("persistent-ssh-01").ssh_enabled is True
+    assert inv.resolve_node("worker-nossh-01").ssh_enabled is False
+    assert inv.resolve_target("new-01", "standard").ssh_enabled is True
+    assert (
+        inv.resolve_target("new-02", "standard", role="persistent").ssh_enabled
+        is False
+    )
+
+
+def test_render_service_identity_slice_swap_and_ipv4_prefer_description():
+    profile = copy.deepcopy(PROFILE)
+    profile["systemd"]["isolation"]["child_slice_memory_swap_max"] = "2G"
+    profile["os"]["ipv4_prefer_description"] = "Custom IPv4 preference"
+    inv = LinodeInventory.model_validate(
+        {
+            "profiles": {"standard": profile},
+            "nodes": [{"label": "worker-01", "profile": "standard"}],
+        }
+    )
+    spec = inv.resolve_node("worker-01")
+    bundle = render_node_bundle(spec)
+    unit = bundle["systemd_unit"]
+    assert "User=worker" in unit
+    assert "Group=worker" in unit
+    slice_unit = bundle["child_slice_unit"]
+    assert "MemorySwapMax=2G" in slice_unit
+    prefer = bundle["ipv4_prefer_unit"]
+    assert "Description=Custom IPv4 preference" in prefer
+    for prefix in ["2001:db8:10::/48", "2001:db8:20::/48"]:
+        assert f"ExecStop=-/usr/sbin/ip -6 route del unreachable {prefix}" in prefer
+
+
+def test_render_default_ipv4_prefer_description_and_exec_stop():
+    spec = inventory().resolve_node("worker-01")
+    prefer = render_node_bundle(spec)["ipv4_prefer_unit"]
+    assert (
+        "Description=Prefer IPv4 by blackholing selected IPv6 prefixes" in prefer
+    )
+    assert (
+        "ExecStop=-/usr/sbin/ip -6 route del unreachable 2001:db8:10::/48" in prefer
+    )
+    assert (
+        "ExecStop=-/usr/sbin/ip -6 route del unreachable 2001:db8:20::/48" in prefer
+    )
+
+
+def test_bootstrap_venv_creation_fails_loudly():
+    spec = inventory().resolve_node("worker-01")
+    script = render_node_bundle(spec)["bootstrap_script"]
+    assert (
+        "if [ ! -x /home/worker/runner/.venv/bin/python ]; then "
+        "python3 -m venv /home/worker/runner/.venv; fi"
+    ) in script
+    assert "/bin/python -m venv" not in script
+    assert "2>/dev/null || true" not in script

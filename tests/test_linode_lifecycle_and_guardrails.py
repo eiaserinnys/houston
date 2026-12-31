@@ -1,4 +1,5 @@
 import json
+import re
 
 import pytest
 from fastapi.testclient import TestClient
@@ -365,6 +366,149 @@ def test_provision_failure_rollback(build):
     assert response.status_code == 502
     assert response.json()["rolled_back"] is False
     assert c2.api.deleted == [] and len(c2.api.instances) == 7
+
+
+def test_provision_generates_root_pass_without_leaking(build):
+    c = build()
+    first = c.call(
+        "post",
+        "/v1/linode/nodes/provision",
+        {"label": "worker-01", "dry_run": False, "reason": "pass"},
+        key="pass-1",
+    )
+    assert first.status_code == 200
+    second = c.call(
+        "post",
+        "/v1/linode/nodes/provision",
+        {
+            "label": "extra-01",
+            "profile": "standard",
+            "dry_run": False,
+            "reason": "pass",
+        },
+        key="pass-2",
+    )
+    assert second.status_code == 200
+    assert len(c.api.created) == 2
+    passwords = [payload.get("root_pass") for payload in c.api.created]
+    for password in passwords:
+        assert isinstance(password, str)
+        assert len(password) >= 16
+        assert re.search(r"[A-Z]", password)
+        assert re.search(r"[a-z]", password)
+        assert re.search(r"[0-9]", password)
+        assert re.search(r"[^A-Za-z0-9]", password)
+    assert passwords[0] != passwords[1]
+    exposed = [
+        first.text,
+        second.text,
+        c.call("get", "/v1/linode/nodes", user="worker").text,
+        c.call("get", "/v1/audit", user="worker").text,
+    ]
+    db = c.app.state.linode.db
+    for table in ("linode_nodes", "operations", "audit_events"):
+        rows = db.execute(f"select * from {table}").fetchall()
+        exposed.append(json.dumps([dict(r) for r in rows], default=str))
+    for password in passwords:
+        assert all(password not in text for text in exposed)
+
+
+def test_provision_ssh_wait_timeout_uses_ssh_wait_stage(build):
+    c = build(transport_kwargs={"fail_on": "true"})
+    c.app.state.linode.ssh_timeout = 0
+    response = c.call(
+        "post",
+        "/v1/linode/nodes/provision",
+        {"label": "worker-01", "dry_run": False, "reason": "ssh"},
+        key="ssh-wait",
+    )
+    assert response.status_code == 502
+    detail = response.json()
+    assert detail["detail"] == "provision_failed"
+    assert detail["stage"] == "ssh_wait"
+    assert detail["rolled_back"] is True
+    events = audit(c, action="create")
+    assert any(
+        r["outcome"] == "failed" and r["reason"] == "ssh_wait" for r in events
+    )
+
+
+def test_provision_health_verifies_v6_routes(build):
+    profile = {
+        "instance": {
+            "region": "us-east",
+            "type": "g6-standard-2",
+            "image": "linode/debian12",
+            "tags": ["worker"],
+            "hourly_usd": 0.1,
+        },
+        "os": {
+            "user": "worker",
+            "group": "worker",
+            "ipv6_unreachable_prefixes": ["2001:db8:10::/48"],
+        },
+        "systemd": {"service_name": "haniel.service"},
+    }
+    inventory = {
+        "profiles": {"standard": profile},
+        "nodes": [{"label": "worker-01", "profile": "standard"}],
+    }
+    missing = build(
+        inventory=inventory,
+        transport_kwargs={
+            "snapshots": {"worker-01": {"ipv6_unreachable_routes": []}}
+        },
+    )
+    response = missing.call(
+        "post",
+        "/v1/linode/nodes/provision",
+        {"label": "worker-01", "dry_run": False, "reason": "routes"},
+        key="routes-bad",
+    )
+    assert response.status_code == 502
+    assert response.json()["stage"] == "health"
+    assert missing.api.deleted == [9000]
+
+    present = build(
+        inventory=inventory,
+        transport_kwargs={
+            "snapshots": {
+                "worker-01": {"ipv6_unreachable_routes": ["2001:db8:10::/48"]}
+            }
+        },
+    )
+    response = present.call(
+        "post",
+        "/v1/linode/nodes/provision",
+        {"label": "worker-01", "dry_run": False, "reason": "routes"},
+        key="routes-ok",
+    )
+    assert response.status_code == 200
+    assert response.json()["provisioned"] is True
+
+    health_profile = json.loads(json.dumps(profile))
+    health_profile["os"].pop("ipv6_unreachable_prefixes")
+    health_profile["healthchecks"] = {
+        "routes_v6_unreachable": ["2001:db8:30::/48"]
+    }
+    health_inventory = {
+        "profiles": {"standard": health_profile},
+        "nodes": [{"label": "worker-01", "profile": "standard"}],
+    }
+    bad_health = build(
+        inventory=health_inventory,
+        transport_kwargs={
+            "snapshots": {"worker-01": {"ipv6_unreachable_routes": []}}
+        },
+    )
+    response = bad_health.call(
+        "post",
+        "/v1/linode/nodes/provision",
+        {"label": "worker-01", "dry_run": False, "reason": "routes"},
+        key="routes-health-bad",
+    )
+    assert response.status_code == 502
+    assert response.json()["stage"] == "health"
 
 
 def test_delete_protection_and_replace_protection(build):

@@ -122,6 +122,12 @@ def snapshot_for(spec, **patch):
                 "MemoryHigh": (
                     spec.systemd.isolation.child_slice_memory_high or "infinity"
                 ),
+                "MemorySwapMax": (
+                    getattr(
+                        spec.systemd.isolation, "child_slice_memory_swap_max", None
+                    )
+                    or "infinity"
+                ),
             },
         },
         "ipv4_prefer_unit": {
@@ -287,6 +293,70 @@ def test_snapshot_script_contract_for_routes_workload_and_runner():
     assert "runner_config" in script
     body = script.split("\n", 1)[1].rsplit("\nHOUSTON_SNAPSHOT_PY", 1)[0]
     compile(body, "houston_snapshot.py", "exec")
+
+
+def test_child_slice_memory_swap_max_renders_and_normalizes():
+    profile = copy.deepcopy(PROFILE)
+    profile["systemd"]["isolation"]["child_slice_memory_swap_max"] = "2G"
+    inv = LinodeInventory.model_validate(
+        {
+            "profiles": {"standard": profile},
+            "nodes": [
+                {
+                    "label": "worker-01",
+                    "profile": "standard",
+                    "instance_id": 101,
+                    "host": "192.0.2.11",
+                }
+            ],
+        }
+    )
+    spec = inv.resolve_node("worker-01")
+    assert "MemorySwapMax=2G" in render_node_bundle(spec)["child_slice_unit"]
+    assert 'prop(slice_name, "MemorySwapMax")' in snapshot_script(spec)
+    live = live_instance(101, "worker-01", "192.0.2.11")
+    snap = snapshot_for(spec)
+    snap["systemd"]["slice"]["MemorySwapMax"] = "2048M"
+    assert evaluate_drift(spec, live, snap) == []
+    snap["systemd"]["slice"]["MemorySwapMax"] = "1G"
+    fields = {d["field"]: d for d in evaluate_drift(spec, live, snap)}
+    assert fields["child_slice:MemorySwapMax"]["severity"] == "restart_required"
+
+
+def test_python_package_detection_handles_mapping_and_distributions(
+    tmp_path, monkeypatch
+):
+    import importlib
+
+    from houston.providers.linode import snapshot as snapshot_module
+
+    assert snapshot_module.python_package_present("pyyaml") is True
+    assert snapshot_module.python_package_present("yaml") is True
+    assert snapshot_module.python_package_present("pytest-asyncio") is True
+    assert snapshot_module.python_package_present("not-a-real-package-xyz") is False
+    (tmp_path / "cv2.py").write_text("")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    importlib.invalidate_caches()
+    assert snapshot_module.python_package_present("opencv-python-headless") is True
+    spec = LinodeInventory.model_validate(INVENTORY).resolve_node("worker-01")
+    script = snapshot_script(spec)
+    assert "importlib.metadata" in script
+    assert "importlib.metadata.distribution(" in script
+    for name in (
+        "pillow",
+        "PIL",
+        "pyyaml",
+        "yaml",
+        "beautifulsoup4",
+        "bs4",
+        "opencv-python",
+        "cv2",
+        "scikit-learn",
+        "sklearn",
+        "pyjwt",
+        "jwt",
+    ):
+        assert name in script
 
 
 def test_runner_config_section_parser():

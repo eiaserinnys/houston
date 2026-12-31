@@ -25,7 +25,11 @@ standby when the block is absent.
 holds named `profiles` and `nodes`. A node references a profile and may set
 `overrides`; overrides are deep-merged over the profile so nested maps such as
 `systemd.environment` keep sibling keys. Node tags combine instance tags and
-node tags without duplicates.
+node tags without duplicates. A node may set `ssh_enabled` explicitly; when it
+is omitted, `role: persistent` nodes default to false and all other nodes
+default to true. Nodes with SSH disabled are only inspected through the
+Linode API: drift reports `ssh_checked: false`, and apply skips them without
+opening an SSH connection.
 
 Profiles describe:
 
@@ -33,12 +37,15 @@ Profiles describe:
   optional `authorized_keys`.
 - `os`: user, group, packages, swap size, tmpdir, optional `tmpfiles_path`
   (default `/etc/tmpfiles.d/{user}-tmp.conf`), `ipv4_prefer_unit` (default
-  `ipv4-prefer.service`), ufw ports and IPv6 prefixes to blackhole for IPv4
-  preference.
+  `ipv4-prefer.service`), `ipv4_prefer_description` (unit description text),
+  ufw ports and IPv6 prefixes to blackhole for IPv4 preference. The IPv4
+  preference unit sets an `ExecStop` route delete line for every prefix.
 - `systemd`: service name, working directory, execute line, environment,
   custom drop-ins, `emit_isolation_dropin` (default true; set false for nodes
   whose cgroup limits live only in the main unit), cgroup memory policy and
-  worker isolation policy.
+  worker isolation policy. The main unit runs with the configured `os.user`
+  and `os.group`. Isolation policy also accepts `child_slice_memory_swap_max`
+  for the child slice unit.
 - `runtimes`: Python, Node and pnpm versions, venv and pth paths, pip packages
   and required binaries.
 - `services`: required env keys (checked by name only, values are never read),
@@ -69,10 +76,12 @@ Severities:
   `13824M` and raw byte counts match. The IPv6 route snapshot parses
   `unreachable <prefix>` entries from `ip -6 route show`.
 - `restart_required`: unit properties (OOMPolicy, memory limits, TMPDIR), OOM
-  score adjustment, child scope slice, isolation environment values and health
-  check failures.
+  score adjustment, child scope slice limits (including `MemorySwapMax`,
+  compared in bytes), isolation environment values and health check failures.
 - `replace_required`: missing instance, region, type, tags, backups flag,
   runtimes, pth, required packages, env key names, files and runner repos.
+  Python package detection accepts the import module name, a small standard
+  distribution-to-module mapping, or an installed distribution.
   Runner repos and services pass when present in the runner config's `repos:`
   and `services:` sections or when the directory and systemd unit exist.
   Active workload detection reads the child scope slice when declared and
@@ -92,19 +101,26 @@ one script, and a fresh snapshot verifies health. A node with active workload
 does not restart unless `allow_restart` is set and either the node is idle or
 `force` is set; held restarts are reported as `skipped_busy`. Nodes without
 `allow_restart` report `restart_not_allowed` and replace findings are left as
-`replace_required`. Failures stop the run early by default and list the
-remaining node labels. Every node records an audit event with action `apply`
-and outcome `dry_run`, `ok`, `skipped_busy` or `failed`.
+`replace_required`. Nodes with `ssh_enabled: false` are skipped as
+`skipped_ssh_disabled` without running any SSH script. Failures stop the run
+early by default and list the remaining node labels. Every node records an
+audit event with action `apply` and outcome `dry_run`, `ok`, `skipped_busy`,
+`skipped_ssh_disabled` or `failed`.
 
 ## Lifecycle
 
 `POST /v1/linode/nodes/provision` creates a node and bootstraps it over SSH. It
 accepts `label`, optional `profile`, `role` and `lifecycle`, `dry_run`
 (default true), `rollback_on_failure` and `reason`. Dry runs return the
-guardrail projection without calling the provider or SSH. Provision uses the
+guardrail projection without calling the provider or SSH. When the image is
+set, a one-time random `root_pass` is generated for the create payload and is
+never returned, logged, audited or stored. Provision uses the
 `Idempotency-Key` header over the shared operations table; the same key with a
-different body returns 409. On bootstrap failure the new instance is deleted
-with basis `create_rollback` unless rollback is disabled.
+different body returns 409. An SSH wait timeout reports stage `ssh_wait`.
+Health verification also checks configured IPv6 unreachable prefixes
+(`healthchecks.routes_v6_unreachable` and `os.ipv6_unreachable_prefixes`). On
+bootstrap failure the new instance is deleted with basis `create_rollback`
+unless rollback is disabled.
 
 `POST /v1/linode/nodes/{label}/replace` creates a new node under `new_label`
 (default `{label}-r{timestamp}`), snapshots the old node for active work and
