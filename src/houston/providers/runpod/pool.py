@@ -8,7 +8,7 @@ from fastapi import HTTPException
 from ...core.audit import record
 from ...core.db import transaction
 from ...core.destroy import DestroyBasis as B
-from ...core.guardrails import check, check_rate
+from ...core.guardrails import capacity, check, check_rate
 from .billing import Billing, rate
 from .launch import Launch, classify, log_provider_error, rejected
 from .ledger import active, assign, forget, pod, replay
@@ -135,7 +135,7 @@ class Pool:
             with transaction(db):
                 if prior := replay(db, user, key, payload):
                     return prior
-                check(self, now, args.pool)
+                evict = check(self, now, args.pool)
                 if index == 0:
                     check_rate(db, now)
                     record(db, "create", user.name, name, "cold", "intent")
@@ -147,6 +147,15 @@ class Pool:
                 db.execute(
                     "insert into runpod_slot_reservations values(?,?)", (name, now)
                 )
+            if evict:
+                # No await before destroy: it marks the pod reaping before its first await.
+                try:
+                    await destroy(self, evict, B.SLOT, user.name, now)
+                except httpx.HTTPError:
+                    with transaction(db):
+                        record(db, "create", user.name, name, "account_limit", "failed")
+                        forget(db, name)
+                    capacity("account_limit")
             data = spec.template | {
                 "name": name,
                 "stopAt": datetime.fromtimestamp(now + spec.lifetime, UTC).isoformat(),
