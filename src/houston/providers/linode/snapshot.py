@@ -1,6 +1,62 @@
+import inspect
 import json
+import textwrap
 
 from .templates import _unit_name
+
+
+def parse_runner_names(text, section):
+    names = set()
+    inside = False
+    child_indent = None
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent == 0:
+            if stripped.startswith(section + ":"):
+                inline = stripped.split(":", 1)[1].strip()
+                if inline.startswith("[") and inline.endswith("]"):
+                    for item in inline[1:-1].split(","):
+                        item = item.strip().strip("'\"")
+                        if item:
+                            names.add(item)
+                    return names
+                inside = True
+                child_indent = None
+                continue
+            inside = False
+            child_indent = None
+            continue
+        if not inside:
+            continue
+        if child_indent is None:
+            child_indent = indent
+        elif indent > child_indent:
+            continue
+        item = stripped
+        if item.startswith("-"):
+            item = item[1:].strip()
+            if not item:
+                continue
+            if ":" in item:
+                key, _, value = item.partition(":")
+                key = key.strip()
+                value = value.strip().strip("'\"")
+                if value:
+                    names.add(value)
+                else:
+                    names.add(key)
+            else:
+                names.add(item.strip("'\""))
+        elif ":" in item:
+            key = item.split(":", 1)[0].strip().strip("'\"")
+            if key:
+                names.add(key)
+    return names
+
 
 SNAPSHOT_PY = r'''
 import importlib.util
@@ -13,6 +69,7 @@ import subprocess
 import urllib.request
 
 PARAMS = json.loads(__PARAMS_JSON__)
+__RUNNER_PARSE__
 
 
 def sh(*args):
@@ -75,8 +132,8 @@ def snapshot():
     prefer = PARAMS["ipv4_unit"]
     prefer_exists = os.path.exists(prefer)
     routes = []
-    for line in sh("ip", "-6", "route", "show", "type", "unreachable").splitlines():
-        m = re.search(r"unreachable\s+([0-9a-fA-F:]+/\d+)", line)
+    for line in sh("ip", "-6", "route", "show").splitlines():
+        m = re.match(r"\s*unreachable\s+([0-9a-fA-F:]+/\d+)", line)
         if m:
             routes.append(m.group(1))
     tmp_mask = False
@@ -156,14 +213,45 @@ def snapshot():
         except Exception:
             pass
         health_tcp[addr] = ok
+    runner_text = read_text(PARAMS["runner_config"]) if PARAMS["runner_config"] else ""
+    config_repos = parse_runner_names(runner_text, "repos")
+    config_services = parse_runner_names(runner_text, "services")
     runner_repos = {}
     for repo in PARAMS["runner_repos"]:
-        runner_repos[repo] = os.path.isdir(os.path.join(PARAMS["working_dir"], repo)) or os.path.isdir(
+        found = os.path.isdir(os.path.join(PARAMS["working_dir"], repo)) or os.path.isdir(
             os.path.join(PARAMS["working_dir"], "repos", repo)
         )
-    runner_services = {s: sh("systemctl", "is-active", s) == "active" for s in PARAMS["runner_services"]}
-    tasks = prop(slice_name, "TasksCurrent") if slice_name else ""
-    workloads = bool(tasks.isdigit() and int(tasks) > 0)
+        runner_repos[repo] = found or repo in config_repos
+    runner_services = {}
+    for name in PARAMS["runner_services"]:
+        active = sh("systemctl", "is-active", name) == "active"
+        short = name.removesuffix(".service")
+        declared = (
+            name in config_services
+            or short in config_services
+            or (name + ".service") in config_services
+        )
+        runner_services[name] = active or declared
+    workloads = False
+    workload_pids = []
+    if slice_name:
+        tasks = prop(slice_name, "TasksCurrent")
+        workloads = bool(tasks.isdigit() and int(tasks) > 0)
+    else:
+        control_group = prop(service, "ControlGroup")
+        threshold = int(PARAMS["workload_oom_threshold"])
+        if control_group:
+            procs = read_text(
+                "/sys/fs/cgroup" + control_group + "/cgroup.procs"
+            ).split()
+            for pid in procs:
+                adj = read_text("/proc/" + pid + "/oom_score_adj").strip()
+                try:
+                    if int(adj) >= threshold:
+                        workload_pids.append(int(pid))
+                except ValueError:
+                    continue
+        workloads = bool(workload_pids)
     return {
         "systemd": {
             "unit": {
@@ -181,7 +269,7 @@ def snapshot():
         "ipv4_prefer_unit": {
             "exists": prefer_exists,
             "content": read_text(prefer) if prefer_exists else "",
-            "active": sh("systemctl", "is-active", "ipv4-prefer.service") == "active",
+            "active": sh("systemctl", "is-active", PARAMS["ipv4_unit_name"]) == "active",
         },
         "ipv6_unreachable_routes": routes,
         "tmp_mount_masked": tmp_mask,
@@ -213,7 +301,7 @@ def snapshot():
             "tcp_local": health_tcp,
         },
         "active_workload_detected": workloads,
-        "active_workloads": [],
+        "active_workloads": workload_pids,
     }
 
 
@@ -227,8 +315,10 @@ def snapshot_params(spec):
         "service": service,
         "dropin_dir": f"/etc/systemd/system/{service}.d",
         "slice": spec.systemd.isolation.child_scope_slice or "",
-        "ipv4_unit": "/etc/systemd/system/ipv4-prefer.service",
-        "tmpfiles": f"/etc/tmpfiles.d/{spec.os.user}-tmp.conf",
+        "ipv4_unit": f"/etc/systemd/system/{spec.os.ipv4_prefer_unit}",
+        "ipv4_unit_name": spec.os.ipv4_prefer_unit,
+        "tmpfiles": spec.os.resolved_tmpfiles_path,
+        "workload_oom_threshold": 100,
         "env_paths": list(spec.services.required_env_keys),
         "files": [f.model_dump() for f in spec.services.required_files],
         "crontabs": [
@@ -249,5 +339,8 @@ def snapshot_params(spec):
 
 def snapshot_script(spec):
     params = json.dumps(snapshot_params(spec))
-    body = SNAPSHOT_PY.replace("__PARAMS_JSON__", repr(params))
+    parser = textwrap.dedent(inspect.getsource(parse_runner_names)).strip()
+    body = SNAPSHOT_PY.replace("__RUNNER_PARSE__", parser).replace(
+        "__PARAMS_JSON__", repr(params)
+    )
     return "python3 - <<'HOUSTON_SNAPSHOT_PY'\n" + body.strip() + "\nHOUSTON_SNAPSHOT_PY\n"

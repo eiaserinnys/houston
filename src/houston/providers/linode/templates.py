@@ -74,6 +74,13 @@ def _isolation_dropin(spec):
     return "\n".join(lines)
 
 
+def _drop_ins(spec):
+    drop_ins = dict(spec.systemd.drop_ins)
+    if spec.systemd.emit_isolation_dropin:
+        drop_ins["30-memory-isolation.conf"] = _isolation_dropin(spec)
+    return drop_ins
+
+
 def _child_slice_unit(spec):
     iso = spec.systemd.isolation
     if not iso.child_scope_slice:
@@ -147,7 +154,7 @@ def _write_bootstrap(spec):
         ]
     if spec.os.mask_tmp_mount:
         parts += ["systemctl mask tmp.mount", ""]
-    tmpfile = f"/etc/tmpfiles.d/{user}-tmp.conf"
+    tmpfile = spec.os.resolved_tmpfiles_path
     parts += [
         _heredoc(tmpfile, _tmpfiles_conf(spec), "HOUSTON_TMPFILES"),
         f"systemd-tmpfiles --create {q(tmpfile)}",
@@ -200,13 +207,16 @@ def _write_bootstrap(spec):
     prefer = _ipv4_prefer_unit(spec)
     if prefer is not None:
         parts += [
-            _heredoc("/etc/systemd/system/ipv4-prefer.service", prefer, "HOUSTON_IPV4"),
+            _heredoc(
+                f"/etc/systemd/system/{spec.os.ipv4_prefer_unit}",
+                prefer,
+                "HOUSTON_IPV4",
+            ),
         ]
     service = _unit_name(spec.systemd.service_name)
     unit = _service_unit(spec)
     parts += [_heredoc(f"/etc/systemd/system/{service}", unit, "HOUSTON_UNIT")]
-    drop_ins = dict(spec.systemd.drop_ins)
-    drop_ins["30-memory-isolation.conf"] = _isolation_dropin(spec)
+    drop_ins = _drop_ins(spec)
     drop_dir = f"/etc/systemd/system/{service}.d"
     for name, content in drop_ins.items():
         parts.append(_heredoc(f"{drop_dir}/{name}", content, "HOUSTON_DROPIN"))
@@ -221,7 +231,7 @@ def _write_bootstrap(spec):
         )
     parts += ["systemctl daemon-reload", ""]
     if prefer is not None:
-        parts.append("systemctl enable --now ipv4-prefer.service")
+        parts.append(f"systemctl enable --now {q(spec.os.ipv4_prefer_unit)}")
     parts.append(f"systemctl enable --now {shlex.quote(service)}")
     parts.append("")
     if spec.services.crontabs:
@@ -263,8 +273,7 @@ def control_plane_plan(spec: ResolvedNodeSpec):
 
 def render_node_bundle(spec: ResolvedNodeSpec):
     service = _unit_name(spec.systemd.service_name)
-    drop_ins = dict(spec.systemd.drop_ins)
-    drop_ins["30-memory-isolation.conf"] = _isolation_dropin(spec)
+    drop_ins = _drop_ins(spec)
     return {
         "systemd_unit": _service_unit(spec),
         "drop_ins": drop_ins,

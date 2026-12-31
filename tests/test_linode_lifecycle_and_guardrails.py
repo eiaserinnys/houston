@@ -662,7 +662,7 @@ def test_autoscaler_policy_and_execution(build):
     executed = c.call(
         "post",
         "/v1/linode/scale/execute",
-        {"demand": {"queued": 4}, "reason": "queue"},
+        {"demand": {"queued": 4}, "reason": "queue", "dry_run": False},
     )
     assert executed.status_code == 200
     body = executed.json()
@@ -709,6 +709,7 @@ def test_autoscaler_policy_and_execution(build):
                 },
             ],
             "reason": "idle",
+            "dry_run": False,
         },
     )
     assert reclaimed.status_code == 200

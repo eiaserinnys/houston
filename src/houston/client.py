@@ -117,8 +117,10 @@ class HoustonClient:
             body["nodes"] = nodes
         return self.request("linode/scale/evaluate", body)
 
-    def linode_scale_execute(self, demand, reason="autoscale", nodes=None):
-        body = {"demand": demand, "reason": reason}
+    def linode_scale_execute(
+        self, demand, reason="autoscale", nodes=None, dry_run=True
+    ):
+        body = {"demand": demand, "reason": reason, "dry_run": dry_run}
         if nodes is not None:
             body["nodes"] = nodes
         return self.request("linode/scale/execute", body)

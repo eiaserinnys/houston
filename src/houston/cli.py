@@ -116,6 +116,9 @@ def main(argv=None):
     lscale.add_argument("--running", type=int, default=0)
     lscale.add_argument("--nodes", type=json.loads)
     lscale.add_argument("--reason", default="autoscale")
+    lscale.add_argument(
+        "--dry-run", action=argparse.BooleanOptionalAction, default=True
+    )
     args = vars(parser.parse_args(argv))
     cmd = args.pop("cmd")
     op = args.pop("op", None)
@@ -178,6 +181,7 @@ def main(argv=None):
                     demand,
                     data.pop("reason", "autoscale"),
                     data.pop("nodes", None),
+                    dry_run=data.pop("dry_run", True),
                 )
         elif cmd != "runpod":
             result = c.get(cmd, **data)

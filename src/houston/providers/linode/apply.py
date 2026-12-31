@@ -41,7 +41,7 @@ def render_apply_script(spec, fields):
     q = shlex.quote
     parts = ["#!/usr/bin/env bash", "set -euo pipefail", ""]
     if "tmpfiles" in fields:
-        tmpfile = f"/etc/tmpfiles.d/{spec.os.user}-tmp.conf"
+        tmpfile = spec.os.resolved_tmpfiles_path
         parts.append(_heredoc(tmpfile, bundle["tmpfiles_conf"], "HOUSTON_TMPFILES"))
         parts.append(f"systemd-tmpfiles --create {q(tmpfile)}")
         parts.append("")
@@ -80,10 +80,14 @@ def render_apply_script(spec, fields):
         prefer = _ipv4_prefer_unit(spec)
         if prefer is not None:
             parts.append(
-                _heredoc("/etc/systemd/system/ipv4-prefer.service", prefer, "HOUSTON_IPV4")
+                _heredoc(
+                    f"/etc/systemd/system/{spec.os.ipv4_prefer_unit}",
+                    prefer,
+                    "HOUSTON_IPV4",
+                )
             )
             parts.append("systemctl daemon-reload")
-            parts.append("systemctl enable --now ipv4-prefer.service")
+            parts.append(f"systemctl enable --now {q(spec.os.ipv4_prefer_unit)}")
         for prefix in spec.os.ipv6_unreachable_prefixes:
             parts.append(f"/usr/sbin/ip -6 route replace unreachable {q(prefix)}")
         parts.append("")

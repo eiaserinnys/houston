@@ -24,9 +24,15 @@ class OsSpec(Strict):
     packages: list[str] = Field(default_factory=list)
     swap_gb: float = Field(default=0, ge=0)
     tmpdir: str = "/var/tmp/worker"
+    tmpfiles_path: str | None = None
+    ipv4_prefer_unit: str = "ipv4-prefer.service"
     ufw_allowed_ports: list[str] = Field(default_factory=list)
     ipv6_unreachable_prefixes: list[str] = Field(default_factory=list)
     mask_tmp_mount: bool = True
+
+    @property
+    def resolved_tmpfiles_path(self):
+        return self.tmpfiles_path or f"/etc/tmpfiles.d/{self.user}-tmp.conf"
 
 
 class CgroupMemoryPolicy(Strict):
@@ -53,6 +59,7 @@ class SystemdSpec(Strict):
     exec_start: str = "/usr/bin/env runner"
     environment: dict[str, str] = Field(default_factory=dict)
     drop_ins: dict[str, str] = Field(default_factory=dict)
+    emit_isolation_dropin: bool = True
     cgroup: CgroupMemoryPolicy = Field(default_factory=CgroupMemoryPolicy)
     isolation: IsolationPolicy = Field(default_factory=IsolationPolicy)
 

@@ -1,4 +1,5 @@
 import json
+from decimal import Decimal, InvalidOperation
 
 from .snapshot import snapshot_script
 from .templates import render_node_bundle
@@ -7,6 +8,31 @@ from .transport import TransportError
 SAFE = "safe_online"
 RESTART = "restart_required"
 REPLACE = "replace_required"
+
+_MEMORY_UNITS = {"K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}
+
+
+def memory_bytes(value):
+    if value is None:
+        return None
+    text = str(value).strip()
+    if text in ("", "infinity"):
+        return text
+    unit = text[-1].upper()
+    if unit in _MEMORY_UNITS:
+        number, multiplier = text[:-1], _MEMORY_UNITS[unit]
+    elif unit == "B":
+        number, multiplier = text[:-1], 1
+    else:
+        number, multiplier = text, 1
+    try:
+        return Decimal(number) * multiplier
+    except InvalidOperation:
+        return text
+
+
+def _memory_equal(expected, actual):
+    return memory_bytes(expected) == memory_bytes(actual)
 
 
 def _drift(field, expected, actual, severity):
@@ -79,8 +105,9 @@ def _safe_drift(spec, bundle, snapshot, drifts):
             )
         )
     actual_swap = float(snapshot.get("swap_gb") or 0)
-    if abs(actual_swap - float(spec.os.swap_gb)) > 0.25:
-        drifts.append(_drift("swap_gb", float(spec.os.swap_gb), actual_swap, SAFE))
+    expected_swap = float(spec.os.swap_gb)
+    if expected_swap > 0 and actual_swap < expected_swap - 0.25:
+        drifts.append(_drift("swap_gb", expected_swap, actual_swap, SAFE))
     drop_ins = (snapshot.get("systemd") or {}).get("drop_ins") or {}
     for name, content in bundle["drop_ins"].items():
         actual = drop_ins.get(name)
@@ -96,7 +123,9 @@ def _safe_drift(spec, bundle, snapshot, drifts):
         )
         if not ok:
             drifts.append(
-                _drift("ipv4_prefer_unit:ipv4-prefer.service", True, False, SAFE)
+                _drift(
+                    f"ipv4_prefer_unit:{spec.os.ipv4_prefer_unit}", True, False, SAFE
+                )
             )
 
 
@@ -106,8 +135,11 @@ def _restart_drift(spec, snapshot, drifts):
     env = systemd.get("env") or {}
     cgroup = spec.systemd.cgroup
     iso = spec.systemd.isolation
-    expectations = [
-        ("unit:OOMPolicy", cgroup.oom_policy, unit.get("OOMPolicy")),
+    if unit.get("OOMPolicy") != cgroup.oom_policy:
+        drifts.append(
+            _drift("unit:OOMPolicy", cgroup.oom_policy, unit.get("OOMPolicy"), RESTART)
+        )
+    for field, expected, actual in [
         ("unit:MemoryMax", cgroup.memory_max or "infinity", unit.get("MemoryMax")),
         ("unit:MemoryHigh", cgroup.memory_high or "infinity", unit.get("MemoryHigh")),
         (
@@ -115,9 +147,8 @@ def _restart_drift(spec, snapshot, drifts):
             cgroup.memory_swap_max or "infinity",
             unit.get("MemorySwapMax"),
         ),
-    ]
-    for field, expected, actual in expectations:
-        if actual != expected:
+    ]:
+        if not _memory_equal(expected, actual):
             drifts.append(_drift(field, expected, actual, RESTART))
     tmpdir = spec.os.tmpdir
     if unit.get("TMPDIR") != tmpdir:
@@ -181,7 +212,7 @@ def _restart_drift(spec, snapshot, drifts):
     if iso.child_scope_slice:
         expected_max = iso.child_slice_memory_max or "infinity"
         expected_high = iso.child_slice_memory_high or "infinity"
-        if slice_unit.get("MemoryMax") != expected_max:
+        if not _memory_equal(expected_max, slice_unit.get("MemoryMax")):
             drifts.append(
                 _drift(
                     "child_slice:MemoryMax",
@@ -190,7 +221,7 @@ def _restart_drift(spec, snapshot, drifts):
                     RESTART,
                 )
             )
-        if slice_unit.get("MemoryHigh") != expected_high:
+        if not _memory_equal(expected_high, slice_unit.get("MemoryHigh")):
             drifts.append(
                 _drift(
                     "child_slice:MemoryHigh",

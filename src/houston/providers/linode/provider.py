@@ -1,11 +1,15 @@
 import json
 import os
+import time
 
 from fastapi import HTTPException
 
+from ...core.audit import record
 from ...core.config import LinodeAutoscalingConfig, LinodeGuardrailConfig
-from .autoscaler import FleetNode, FleetSnapshot, ThresholdScalePolicy
+from ...core.destroy import DestroyBasis
+from .autoscaler import FleetNode, FleetSnapshot, ScaleDemand, ThresholdScalePolicy
 from .client import LinodeAPI
+from .destroyer import destroy_node, protection_reasons
 from .spec import LinodeInventory, ResolvedNodeSpec, load_inventory
 from .transport import SSHTransport
 
@@ -20,6 +24,9 @@ class LinodeProvider:
         self.transport = transport
         self.owns_api = False
         self.inventory = None
+        self.live = {}
+        self.types = {}
+        self.last_sync_at = None
         self.poll_interval = 5.0
         self.instance_timeout = 300.0
         self.ssh_timeout = 300.0
@@ -55,10 +62,129 @@ class LinodeProvider:
         register(app, self)
 
     async def reconcile_tick(self, observe_only):
+        if not self.configured:
+            return None
+        now = time.time()
+        instances = await self.api.list_instances()
+        if not self.types:
+            self.types = {t["id"]: t for t in await self.api.list_types()}
+        self.live = {inst["id"]: inst for inst in instances}
+        self.last_sync_at = now
+        if observe_only or not self.cfg.autoscaling.enabled:
+            return None
+        decision = self.policy.evaluate(ScaleDemand(), self.fleet_snapshot(), now)
+        reclaimed = []
+        for label in decision.reclaim:
+            try:
+                spec = self.resolve_node(label)
+            except HTTPException:
+                continue
+            if (
+                spec.lifecycle != "ephemeral"
+                or spec.protected
+                or spec.role == "persistent"
+            ):
+                continue
+            live = self._live_for(spec)
+            if live is None:
+                continue
+            await destroy_node(
+                self, spec, live, DestroyBasis.SCALE_DOWN, "autoscaler", now
+            )
+            self.live.pop(live.get("id"), None)
+            record(
+                self.db,
+                "scale_down",
+                "autoscaler",
+                label,
+                decision.reason,
+                "ok",
+                "linode",
+            )
+            reclaimed.append(label)
+        return {"decision": decision.model_dump(), "reclaimed": reclaimed}
+
+    def _live_for(self, spec):
+        if spec.instance_id is not None and spec.instance_id in self.live:
+            return self.live[spec.instance_id]
+        for instance in self.live.values():
+            if instance.get("label") == spec.label:
+                return instance
         return None
 
+    def _managed_specs(self):
+        specs = []
+        labels = set()
+        if self.inventory is not None:
+            for node in self.inventory.nodes:
+                specs.append(self.resolve_node(node.label))
+                labels.add(node.label)
+        rows = self.db.execute(
+            "select label from linode_nodes where state != 'deleted'"
+        ).fetchall()
+        for row in rows:
+            if row["label"] in labels:
+                continue
+            try:
+                specs.append(self.resolve_node(row["label"]))
+            except HTTPException:
+                continue
+        return specs
+
+    def _matched_live(self):
+        pairs = []
+        seen = set()
+        for spec in self._managed_specs():
+            live = self._live_for(spec)
+            if live is None or live.get("id") in seen:
+                continue
+            seen.add(live.get("id"))
+            pairs.append((spec, live))
+        return pairs
+
+    def _hourly_usd(self, instance):
+        entry = self.types.get(instance.get("type")) or {}
+        return float((entry.get("price") or {}).get("hourly") or 0)
+
     def spend_snapshot(self):
-        return None
+        if not self.configured:
+            return None
+        guardrails = self.guardrails
+        pairs = self._matched_live()
+        hourly = sum(self._hourly_usd(instance) for instance in self.live.values())
+        protected = sum(
+            1 for spec, live in pairs if protection_reasons(spec, live, guardrails)
+        )
+        return {
+            "nodes": len(self.live),
+            "managed_nodes": len(pairs),
+            "protected_nodes": protected,
+            "unmanaged_nodes": len(self.live) - len(pairs),
+            "hourly_usd": round(hourly, 4),
+            "hourly_limit": guardrails.hourly_limit,
+            "max_nodes": guardrails.max_nodes,
+            "last_sync_at": self.last_sync_at,
+        }
+
+    def unmanaged_instances(self):
+        matched = {live.get("id") for _, live in self._matched_live()}
+        result = []
+        for instance_id, instance in self.live.items():
+            if instance_id in matched:
+                continue
+            result.append(
+                {
+                    "id": instance_id,
+                    "label": instance.get("label"),
+                    "status": instance.get("status"),
+                    "region": instance.get("region"),
+                    "type": instance.get("type"),
+                    "ipv4": list(instance.get("ipv4") or []),
+                    "tags": list(instance.get("tags") or []),
+                    "hourly_usd": self._hourly_usd(instance),
+                }
+            )
+        return result
 
     async def close(self):
         if self.owns_api and self.api is not None:

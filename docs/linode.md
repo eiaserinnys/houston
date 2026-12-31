@@ -31,10 +31,14 @@ Profiles describe:
 
 - `instance`: region, type, image, backups, tags, optional hourly quote and
   optional `authorized_keys`.
-- `os`: user, group, packages, swap size, tmpdir, ufw ports and IPv6 prefixes
-  to blackhole for IPv4 preference.
+- `os`: user, group, packages, swap size, tmpdir, optional `tmpfiles_path`
+  (default `/etc/tmpfiles.d/{user}-tmp.conf`), `ipv4_prefer_unit` (default
+  `ipv4-prefer.service`), ufw ports and IPv6 prefixes to blackhole for IPv4
+  preference.
 - `systemd`: service name, working directory, execute line, environment,
-  custom drop-ins, cgroup memory policy and worker isolation policy.
+  custom drop-ins, `emit_isolation_dropin` (default true; set false for nodes
+  whose cgroup limits live only in the main unit), cgroup memory policy and
+  worker isolation policy.
 - `runtimes`: Python, Node and pnpm versions, venv and pth paths, pip packages
   and required binaries.
 - `services`: required env keys (checked by name only, values are never read),
@@ -59,12 +63,21 @@ Severities:
 
 - `safe_online`: tmpfiles, ufw state and rules, crontab entries, IPv6
   blackhole routes, tmp.mount mask, swap size, drop-in content and the IPv4
-  preference unit. These are applied without restarting the service.
+  preference unit. These are applied without restarting the service. Swap
+  only drifts when the declared size is above zero and the live swap is below
+  it by more than 0.25 GB; memory limits compare in bytes so `13.5G`,
+  `13824M` and raw byte counts match. The IPv6 route snapshot parses
+  `unreachable <prefix>` entries from `ip -6 route show`.
 - `restart_required`: unit properties (OOMPolicy, memory limits, TMPDIR), OOM
   score adjustment, child scope slice, isolation environment values and health
   check failures.
 - `replace_required`: missing instance, region, type, tags, backups flag,
   runtimes, pth, required packages, env key names, files and runner repos.
+  Runner repos and services pass when present in the runner config's `repos:`
+  and `services:` sections or when the directory and systemd unit exist.
+  Active workload detection reads the child scope slice when declared and
+  otherwise checks the service cgroup for processes with `oom_score_adj` of at
+  least 100.
 
 A stopped or missing instance reports only the API drift and skips SSH.
 
@@ -105,6 +118,14 @@ intent and outcome through the shared audit table.
 
 ## Guardrails and protection
 
+Each scheduler tick syncs the live instance and type snapshots when the
+provider is configured. `GET /v1/linode/status` and `GET /v1/status` report a
+spend snapshot with `nodes`, `managed_nodes`, `protected_nodes`,
+`unmanaged_nodes`, `hourly_usd`, `hourly_limit`, `max_nodes` and
+`last_sync_at`. `GET /v1/linode/nodes` lists declared nodes alongside
+`unmanaged` instances seen only through the live API and `live_status`. When
+Linode is not configured the tick is a no-op and the spend snapshot is null.
+
 Guardrails check live node count (`max_nodes`), managed rows
 (`max_managed_nodes`), per-node hourly price (`per_node_hourly_limit`), account
 hourly burn (`hourly_limit`) and creation rate (`create_rate_10m`,
@@ -113,17 +134,25 @@ are recorded in audit as `denied`.
 
 Deletion protection triggers for nodes with `protected: true`, role
 `persistent`, protected tags on the live or declared tags, protected instance
-ids and protected labels. Protected deletion returns 403 `protected_node` with
-the list of reasons and an audit record. There is no bypass flag.
+ids and protected labels. Instance id and label checks cover both the declared
+spec and the live API instance. Protected deletion returns 403
+`protected_node` with the list of reasons and an audit record. There is no
+bypass flag.
 
 ## Autoscaling
 
 `POST /v1/linode/scale/evaluate` accepts `demand` (`queued`, `running`) and
 optional `nodes` (the managed fleet snapshot). It returns the policy decision:
 how many ephemeral nodes to add, a reclaim list and the profile to use.
-`POST /v1/linode/scale/execute` evaluates and applies the decision, creating
-ephemeral nodes with profile `default_ephemeral_profile` and deleting
-reclaimed ephemeral nodes with basis `idle_reclaim`.
+`POST /v1/linode/scale/execute` defaults to `dry_run: true`, returning the
+decision and planned actions without provider calls or deletions and recording
+an audit event with outcome `dry_run`. With `dry_run: false` it applies the
+decision, creating ephemeral nodes with profile `default_ephemeral_profile` and
+deleting reclaimed ephemeral nodes with basis `idle_reclaim`. The CLI
+`linode scale-execute` follows the same `--dry-run` / `--no-dry-run` default.
+When autoscaling is enabled, scheduler ticks that are not observation ticks
+reclaim idle ephemeral nodes through the same destroyer with actor
+`autoscaler`.
 
 `ThresholdScalePolicy` only acts when `enabled` is true. It reclaims ephemeral
 nodes that are not protected, are not persistent, have no active sessions and

@@ -14,9 +14,12 @@ def protection_reasons(spec, live, guardrails):
     for tag in guardrails.protected_tags:
         if tag in tags:
             reasons.append(f"protected_tag:{tag}")
-    if spec.instance_id is not None and spec.instance_id in guardrails.protected_ids:
+    live = live or {}
+    ids = [i for i in (spec.instance_id, live.get("id")) if i is not None]
+    if any(i in guardrails.protected_ids for i in ids):
         reasons.append("protected_id")
-    if spec.label in guardrails.protected_labels:
+    labels = [l for l in (spec.label, live.get("label")) if l]
+    if any(l in guardrails.protected_labels for l in labels):
         reasons.append("protected_label")
     return reasons
 

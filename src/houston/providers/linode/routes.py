@@ -33,6 +33,7 @@ class ScaleEvaluateRequest(BaseModel, extra="forbid"):
 
 
 class ScaleExecuteRequest(ScaleEvaluateRequest):
+    dry_run: bool = True
     reason: str = "autoscale"
 
 
@@ -62,7 +63,11 @@ def register(app, provider):
 
     @app.get(prefix + "/nodes")
     async def nodes(user=Depends(worker)):
-        return {"nodes": provider.list_nodes()}
+        return {
+            "nodes": provider.list_nodes(),
+            "unmanaged": provider.unmanaged_instances(),
+            "live_status": provider.spend_snapshot(),
+        }
 
     @app.get(prefix + "/plan")
     async def plan(node: str | None = None, user=Depends(worker)):
@@ -151,6 +156,19 @@ def register(app, provider):
         else:
             fleet = provider.fleet_snapshot()
         decision = provider.policy.evaluate(args.demand, fleet, now)
+        if args.dry_run:
+            record(
+                provider.db, "scale", user.name, "fleet", args.reason, "dry_run", "linode"
+            )
+            return {
+                "dry_run": True,
+                "decision": decision.model_dump(),
+                "planned": {
+                    "scale_up": decision.scale_up,
+                    "profile": decision.profile,
+                    "reclaim": list(decision.reclaim),
+                },
+            }
         created = []
         for _ in range(decision.scale_up):
             label = f"ephemeral-{int(now)}-{uuid.uuid4().hex[:6]}"
@@ -198,6 +216,7 @@ def register(app, provider):
             )
             reclaimed.append(label)
         return {
+            "dry_run": False,
             "decision": decision.model_dump(),
             "scale_up": created,
             "reclaimed": reclaimed,

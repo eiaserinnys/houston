@@ -65,6 +65,8 @@ houston linode provision worker-01 --no-dry-run --key create-1
 houston linode replace worker-01 --new-label worker-01-new --no-dry-run --key replace-1
 houston linode delete worker-01 --reason "retired"
 houston linode scale-eval --queued 4
+houston linode scale-execute --queued 4 --dry-run
+houston linode scale-execute --queued 4 --no-dry-run --reason grow
 ```
 
 See [Linode provider](docs/linode.md) for inventory schema, drift severity,
