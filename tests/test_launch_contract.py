@@ -122,7 +122,7 @@ def test_fallback(api):
     assert p["gpu"] == "second" and len(p["gpu_attempts"]) == 2 and p["disk_gb"] == 40
     assert read(api, "runpod/list")["pods"][0]["holder"] == "worker-1"
     r = api.call("release", pod_id=p["id"], lease_id=p["lease_id"]).json()
-    assert r["idle_expires_at"] == pytest.approx(api.now + 420, abs=3)
+    assert r["idle_expires_at"] == pytest.approx(api.now + 25 * 60, abs=3)
     assert api.call("cleanup", "admin").is_success and not api.f.deleted
     assert api.call("acquire", **spec).json()["reused"]
 

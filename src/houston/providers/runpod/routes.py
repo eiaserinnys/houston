@@ -27,6 +27,7 @@ class Input(Ready):
     minutes: int = Field(default=30, gt=0)
     terminate: bool = False
     all: bool = False
+    hedge: bool = False
     gpu: str | None = None
     gpu_fallbacks: list[str] = []
     image: str | None = None
@@ -170,11 +171,8 @@ def register(app, pool):
                 "denied",
             )
             raise
-        record(
-            pool.db,
-            op,
-            user.name,
-            result.get("pod_id", args.pod_id),
-            "terminate_blocked" if result.get("terminate_blocked") else "requested",
-        )
+        reason = "terminate_blocked" if result.get("terminate_blocked") else "requested"
+        if args.hedge and op in ("create", "acquire"):
+            reason = "requested_hedge"
+        record(pool.db, op, user.name, result.get("pod_id", args.pod_id), reason)
         return result
