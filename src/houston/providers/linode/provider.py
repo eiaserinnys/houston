@@ -28,6 +28,7 @@ class LinodeProvider:
         self.types = {}
         self.last_sync_at = None
         self.poll_interval = 5.0
+        self.apply_health_timeout = 180.0
         self.instance_timeout = 300.0
         self.ssh_timeout = 300.0
         if cfg is not None:

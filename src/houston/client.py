@@ -25,7 +25,8 @@ class HoustonClient:
 
     def send(self, req):
         try:
-            with urlopen(req, timeout=45) as response:
+            timeout = 600 if req.full_url == self.url + "/v1/linode/apply" else 45
+            with urlopen(req, timeout=timeout) as response:
                 return json.load(response)
         except HTTPError as e:
             raw = e.read().decode("utf-8", errors="replace")

@@ -1,5 +1,7 @@
+import asyncio
 import json
 import shlex
+import time
 
 from pydantic import BaseModel, Field
 
@@ -223,12 +225,20 @@ async def _apply_one(provider, spec, args, user, now):
         )
         await provider.transport.run(target, script)
         node["applied"] = applied
-        raw = await provider.transport.run(target, snapshot_script(spec))
-        try:
-            snapshot_after = json.loads(raw)
-        except (ValueError, TypeError):
-            snapshot_after = {}
-        failures = [d["field"] for d in health_failures(spec, live, snapshot_after)]
+        timeout = provider.apply_health_timeout if restart_allowed and restart else 0
+        deadline = time.monotonic() + timeout
+        check = snapshot_script(spec)
+        while True:
+            raw = await provider.transport.run(target, check)
+            try:
+                snapshot_after = json.loads(raw)
+            except (ValueError, TypeError):
+                snapshot_after = {}
+            failures = [d["field"] for d in health_failures(spec, live, snapshot_after)]
+            remaining = deadline - time.monotonic()
+            if not failures or remaining <= 0:
+                break
+            await asyncio.sleep(min(provider.poll_interval, remaining))
         if failures:
             node["status"] = "failed"
             node["health_failures"] = failures

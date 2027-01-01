@@ -784,3 +784,39 @@ def test_dropin_drift_is_not_written_without_restart(harness):
     assert len(rewrites) == 1
     assert "HOUSTON_UNIT" in rewrites[0]
     assert ".d/30-memory-isolation.conf" in rewrites[0]
+
+
+def test_apply_restart_recovers_and_continues(harness):
+    inv = LinodeInventory.model_validate(INVENTORY)
+    spec = inv.resolve_node("worker-01")
+    drifted = snapshot_for(spec, **{"systemd.unit.MemoryMax": "8G"})
+    starting = snapshot_for(spec, **{"healthchecks.tcp_local": {}})
+    c = harness(snapshots={
+        spec.label: [drifted, starting, snapshot_for(spec)],
+        "worker-02": snapshot_for(inv.resolve_node("worker-02")),
+    })
+    c.app.state.linode.apply_health_timeout = 0.1
+    c.app.state.linode.poll_interval = 0.001
+    body = c.post_json(
+        "/v1/linode/apply", {"dry_run": False, "allow_restart": True, "reason": "rolling"}
+    ).json()
+    assert body["nodes"][0]["status"] == "applied"
+    assert body["nodes"][0]["health_failures"] == []
+    assert body["nodes"][1]["label"] == "worker-02"
+
+
+def test_apply_restart_timeout_reports_last_failures(harness):
+    spec = LinodeInventory.model_validate(INVENTORY).resolve_node("worker-01")
+    drifted = snapshot_for(spec, **{"systemd.unit.MemoryMax": "8G"})
+    starting = snapshot_for(spec, **{"healthchecks.http_local": {}})
+    failed = snapshot_for(spec, **{"healthchecks.tcp_local": {}})
+    c = harness(snapshots={spec.label: [drifted, starting, failed]})
+    c.app.state.linode.apply_health_timeout = 0.02
+    c.app.state.linode.poll_interval = 0.001
+    body = c.post_json(
+        "/v1/linode/apply", {"dry_run": False, "allow_restart": True, "reason": "timeout"}
+    ).json()
+    node = body["nodes"][0]
+    assert node["status"] == "failed"
+    assert node["health_failures"] == [f"health:tcp:{spec.healthchecks.tcp_local[0]}"]
+    assert body["remaining"] == ["worker-02"]
