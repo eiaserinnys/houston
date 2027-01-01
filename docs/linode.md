@@ -40,12 +40,21 @@ Profiles describe:
   `ipv4-prefer.service`), `ipv4_prefer_description` (unit description text),
   ufw ports and IPv6 prefixes to blackhole for IPv4 preference. The IPv4
   preference unit sets an `ExecStop` route delete line for every prefix.
-- `systemd`: service name, working directory, execute line, environment,
-  custom drop-ins, `emit_isolation_dropin` (default true; set false for nodes
-  whose cgroup limits live only in the main unit), cgroup memory policy and
-  worker isolation policy. The main unit runs with the configured `os.user`
-  and `os.group`. Isolation policy also accepts `child_slice_memory_swap_max`
-  for the child slice unit.
+- `systemd`: service name, `description` (unit description, default
+  `Houston worker service`), working directory, execute line, optional
+  `restart_sec` (`RestartSec`), environment, custom drop-ins,
+  `emit_isolation_dropin` (default true; set false for nodes whose cgroup
+  limits live only in the main unit), cgroup memory policy and worker
+  isolation policy. The main unit runs with the configured `os.user` and
+  `os.group`. Isolation policy accepts `control_plane_oom_score_adj`
+  (`OOMScoreAdjust`), `delegate_controllers` (`Delegate=`),
+  `delegate_subgroup` (`DelegateSubgroup=`) and the workload trio
+  `workload_subgroup`, `workload_memory_max` and `workload_memory_max_env`.
+  The workload fields are set together and require `delegate_subgroup`;
+  `workload_memory_max` is a positive integer with an optional `K`, `M` or
+  `G` unit. The isolation drop-in passes the workload limit as
+  `Environment=<workload_memory_max_env>=<workload_memory_max>` and the
+  service creates its workload sibling cgroups under `workload_subgroup`.
 - `runtimes`: Python, Node and pnpm versions, venv and pth paths, pip packages
   and required binaries.
 - `services`: required env keys (checked by name only, values are never read),
@@ -56,8 +65,8 @@ Profiles describe:
 
 `GET /v1/linode/plan` and `GET /v1/linode/nodes/{label}/render` show the
 resolved node and its rendered bundle. The bundle contains `systemd_unit`,
-`drop_ins`, `child_slice_unit`, `ipv4_prefer_unit`, `tmpfiles_conf`,
-`bootstrap_script` and `control_plane_plan`. The bootstrap script is
+`drop_ins`, `ipv4_prefer_unit`, `tmpfiles_conf`, `bootstrap_script` and
+`control_plane_plan`. The bootstrap script is
 idempotent and uses quoted arguments and fixed heredocs.
 
 ## Drift
@@ -69,24 +78,29 @@ change the node. Env files contribute key names only.
 Severities:
 
 - `safe_online`: tmpfiles, ufw state and rules, crontab entries, IPv6
-  blackhole routes, tmp.mount mask, swap size, drop-in content and the IPv4
-  preference unit. These are applied without restarting the service. Swap
-  only drifts when the declared size is above zero and the live swap is below
-  it by more than 0.25 GB; memory limits compare in bytes so `13.5G`,
-  `13824M` and raw byte counts match. The IPv6 route snapshot parses
-  `unreachable <prefix>` entries from `ip -6 route show`.
+  blackhole routes, tmp.mount mask, swap size and the IPv4 preference unit.
+  These are applied without restarting the service. Swap only drifts when the
+  declared size is above zero and the live swap is below it by more than
+  0.25 GB; memory limits compare in bytes so `13.5G`, `13824M` and raw byte
+  counts match. The IPv6 route snapshot parses `unreachable <prefix>` entries
+  from `ip -6 route show`.
 - `restart_required`: unit properties (OOMPolicy, memory limits, TMPDIR), OOM
-  score adjustment, child scope slice limits (including `MemorySwapMax`,
-  compared in bytes), isolation environment values and health check failures.
+  score adjustment, service drop-in content, loaded `DelegateControllers`
+  (order-insensitive) and `DelegateSubgroup`, the service main process running
+  in the delegate subgroup cgroup, the workload cgroup `memory.max` value (a
+  missing directory counts as drift), the workload limit unit environment
+  value and health check failures. Service drop-ins are applied only together
+  with the main unit and a restart.
 - `replace_required`: missing instance, region, type, tags, backups flag,
   runtimes, pth, required packages, env key names, files and runner repos.
   Python package detection accepts the import module name, a small standard
   distribution-to-module mapping, or an installed distribution.
   Runner repos and services pass when present in the runner config's `repos:`
   and `services:` sections or when the directory and systemd unit exist.
-  Active workload detection reads the child scope slice when declared and
-  otherwise checks the service cgroup for processes with `oom_score_adj` of at
-  least 100.
+  Active workload detection walks the service cgroup and all nested cgroups,
+  reading `cgroup.procs` in each; any process with `oom_score_adj` of at least
+  100 marks the node active. When the service cgroup or its process lists
+  cannot be read, the node is treated as active rather than idle.
 
 A stopped or missing instance reports only the API drift and skips SSH.
 

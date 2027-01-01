@@ -11,8 +11,8 @@ managed node table (`004_linode.sql`), declarative inventory and templates,
 plan and drift comparison, explicit apply route and reconciliation tick. It
 shares principals, audit, destruction proof and operation-key idempotency.
 Declared inventory nodes resolve profiles with deep-merged overrides; the
-rendered bundle holds the systemd unit, isolation drop-ins, child slice,
-IPv4 preference unit, tmpfiles entry, bootstrap script and control-plane plan.
+rendered bundle holds the systemd unit, isolation drop-ins, IPv4 preference
+unit, tmpfiles entry, bootstrap script and control-plane plan.
 
 Drift evaluation separates API facts (instance exists, status, region, type,
 tags, backups) from read-only SSH snapshots. SSH findings are classified as

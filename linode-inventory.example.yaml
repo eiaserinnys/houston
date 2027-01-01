@@ -18,8 +18,10 @@ profiles:
       ipv4_prefer_description: Prefer IPv4 by blackholing selected IPv6 prefixes
     systemd:
       service_name: haniel.service
+      description: Worker runner service
       working_dir: /home/worker/runner
       exec_start: /usr/bin/env runner
+      restart_sec: 5
       environment:
         CONTROL_PLANE_URL: https://cp.example.com
         MAX_CONCURRENT: "4"
@@ -31,13 +33,11 @@ profiles:
         oom_group: true
       isolation:
         control_plane_oom_score_adj: -500
-        worker_child_oom_score_adj: 500
-        child_scope_slice: houston-worker.slice
-        child_slice_memory_max: 10G
-        child_slice_memory_high: 9G
-        child_slice_memory_swap_max: 1G
-        session_isolation_mode: enforce
-        protected_processes: [haniel, soul-server]
+        delegate_controllers: [memory, pids]
+        delegate_subgroup: control
+        workload_subgroup: workload
+        workload_memory_max: 10G
+        workload_memory_max_env: WORKLOAD_MEMORY_MAX
     runtimes:
       python_version: "3.11"
       python_venv_path: /home/worker/runner/.venv
@@ -103,12 +103,11 @@ profiles:
         memory_swap_max: 4G
       isolation:
         control_plane_oom_score_adj: -500
-        worker_child_oom_score_adj: 500
-        child_scope_slice: houston-worker.slice
-        child_slice_memory_max: 16G
-        child_slice_memory_high: 14G
-        session_isolation_mode: enforce
-        protected_processes: [haniel, soul-server]
+        delegate_controllers: [memory, pids]
+        delegate_subgroup: control
+        workload_subgroup: workload
+        workload_memory_max: 16G
+        workload_memory_max_env: WORKLOAD_MEMORY_MAX
     bindings:
       control_plane_url: https://cp.example.com
       max_concurrent: 2

@@ -8,6 +8,7 @@ from houston.providers.linode.apply import render_apply_script
 from houston.providers.linode.destroyer import protection_reasons
 from houston.providers.linode.drift import evaluate_drift
 from houston.providers.linode.snapshot import (
+    detect_active_workload,
     parse_runner_names,
     snapshot_params,
     snapshot_script,
@@ -42,10 +43,11 @@ PROFILE = {
         },
         "isolation": {
             "control_plane_oom_score_adj": -500,
-            "child_scope_slice": "houston-worker.slice",
-            "child_slice_memory_max": "10G",
-            "child_slice_memory_high": "9.5G",
-            "session_isolation_mode": "enforce",
+            "delegate_controllers": ["memory", "pids"],
+            "delegate_subgroup": "control",
+            "workload_subgroup": "workload",
+            "workload_memory_max": "10G",
+            "workload_memory_max_env": "WORKLOAD_MEMORY_MAX",
         },
     },
     "services": {
@@ -94,6 +96,11 @@ def live_instance(id, label, host, **overrides):
 
 def snapshot_for(spec, **patch):
     bundle = render_node_bundle(spec)
+    iso = spec.systemd.isolation
+    control_group = "/system.slice/" + bundle["service_name"]
+    env = {"TMPDIR": spec.os.tmpdir}
+    if iso.workload_memory_max_env and iso.workload_memory_max:
+        env[iso.workload_memory_max_env] = iso.workload_memory_max
     snap = {
         "systemd": {
             "unit": {
@@ -103,32 +110,21 @@ def snapshot_for(spec, **patch):
                 "MemorySwapMax": spec.systemd.cgroup.memory_swap_max or "infinity",
                 "TMPDIR": spec.os.tmpdir,
             },
-            "env": {
-                "TMPDIR": spec.os.tmpdir,
-                "HOUSTON_SESSION_ISOLATION_MODE": (
-                    spec.systemd.isolation.session_isolation_mode
-                ),
-                "HOUSTON_CHILD_SCOPE_SLICE": spec.systemd.isolation.child_scope_slice,
-            },
-            "oom_score_adjust": (
-                spec.systemd.isolation.control_plane_oom_score_adj or 0
-            ),
+            "env": env,
+            "oom_score_adjust": iso.control_plane_oom_score_adj or 0,
             "drop_ins": dict(bundle["drop_ins"]),
-            "slice": {
-                "name": spec.systemd.isolation.child_scope_slice or "",
-                "MemoryMax": (
-                    spec.systemd.isolation.child_slice_memory_max or "infinity"
-                ),
-                "MemoryHigh": (
-                    spec.systemd.isolation.child_slice_memory_high or "infinity"
-                ),
-                "MemorySwapMax": (
-                    getattr(
-                        spec.systemd.isolation, "child_slice_memory_swap_max", None
-                    )
-                    or "infinity"
-                ),
-            },
+            "control_group": control_group,
+            "delegate_controllers": " ".join(iso.delegate_controllers),
+            "delegate_subgroup": iso.delegate_subgroup,
+            "main_pid": 4321,
+            "main_cgroup": (
+                control_group + "/" + iso.delegate_subgroup
+                if iso.delegate_subgroup
+                else control_group
+            ),
+            "workload_memory_max": (
+                iso.workload_memory_max if iso.workload_subgroup else None
+            ),
         },
         "ipv4_prefer_unit": {
             "exists": bundle["ipv4_prefer_unit"] is not None,
@@ -196,12 +192,13 @@ def test_decimal_memory_limits_compare_by_bytes():
     snap = snapshot_for(spec)
     snap["systemd"]["unit"]["MemoryHigh"] = "12800M"
     snap["systemd"]["unit"]["MemorySwapMax"] = "2048M"
-    snap["systemd"]["slice"]["MemoryMax"] = "10240M"
-    snap["systemd"]["slice"]["MemoryHigh"] = "9728M"
+    snap["systemd"]["workload_memory_max"] = "10737418240"
     assert evaluate_drift(spec, live, snap) == []
     snap["systemd"]["unit"]["MemoryMax"] = "8G"
+    snap["systemd"]["workload_memory_max"] = "8G"
     fields = {d["field"] for d in evaluate_drift(spec, live, snap)}
     assert "unit:MemoryMax" in fields
+    assert "workload_memory_max" in fields
 
 
 def test_swap_only_drifts_when_below_declared_minus_margin():
@@ -291,36 +288,101 @@ def test_snapshot_script_contract_for_routes_workload_and_runner():
     assert "workload_oom_threshold" in script
     assert "parse_runner_names" in script
     assert "runner_config" in script
+    assert "DelegateControllers" in script
+    assert "DelegateSubgroup" in script
+    assert "workload_subgroup" in script
+    assert "memory.max" in script
+    assert ".slice" not in script
     body = script.split("\n", 1)[1].rsplit("\nHOUSTON_SNAPSHOT_PY", 1)[0]
     compile(body, "houston_snapshot.py", "exec")
 
 
-def test_child_slice_memory_swap_max_renders_and_normalizes():
-    profile = copy.deepcopy(PROFILE)
-    profile["systemd"]["isolation"]["child_slice_memory_swap_max"] = "2G"
-    inv = LinodeInventory.model_validate(
-        {
-            "profiles": {"standard": profile},
-            "nodes": [
-                {
-                    "label": "worker-01",
-                    "profile": "standard",
-                    "instance_id": 101,
-                    "host": "192.0.2.11",
-                }
-            ],
-        }
-    )
+def test_delegate_and_workload_drift_checks():
+    inv = LinodeInventory.model_validate(INVENTORY)
     spec = inv.resolve_node("worker-01")
-    assert "MemorySwapMax=2G" in render_node_bundle(spec)["child_slice_unit"]
-    assert 'prop(slice_name, "MemorySwapMax")' in snapshot_script(spec)
     live = live_instance(101, "worker-01", "192.0.2.11")
+
     snap = snapshot_for(spec)
-    snap["systemd"]["slice"]["MemorySwapMax"] = "2048M"
+    snap["systemd"]["delegate_controllers"] = "pids memory"
     assert evaluate_drift(spec, live, snap) == []
-    snap["systemd"]["slice"]["MemorySwapMax"] = "1G"
+
+    snap = snapshot_for(spec)
+    snap["systemd"]["delegate_controllers"] = "memory"
     fields = {d["field"]: d for d in evaluate_drift(spec, live, snap)}
-    assert fields["child_slice:MemorySwapMax"]["severity"] == "restart_required"
+    assert fields["delegate_controllers"]["severity"] == "restart_required"
+
+    snap = snapshot_for(spec)
+    snap["systemd"]["delegate_subgroup"] = "other"
+    fields = {d["field"]: d for d in evaluate_drift(spec, live, snap)}
+    assert fields["delegate_subgroup"]["severity"] == "restart_required"
+
+    snap = snapshot_for(spec)
+    snap["systemd"]["main_cgroup"] = "/system.slice/haniel.service"
+    fields = {d["field"]: d for d in evaluate_drift(spec, live, snap)}
+    assert fields["main_pid_cgroup"]["severity"] == "restart_required"
+    assert "delegate_controllers" not in fields
+    assert "delegate_subgroup" not in fields
+
+    snap = snapshot_for(spec)
+    snap["systemd"]["workload_memory_max"] = "8G"
+    fields = {d["field"]: d for d in evaluate_drift(spec, live, snap)}
+    assert fields["workload_memory_max"]["severity"] == "restart_required"
+
+    snap = snapshot_for(spec)
+    snap["systemd"]["workload_memory_max"] = None
+    fields = {d["field"]: d for d in evaluate_drift(spec, live, snap)}
+    assert fields["workload_memory_max"]["severity"] == "restart_required"
+
+    snap = snapshot_for(spec)
+    snap["systemd"]["env"].pop("WORKLOAD_MEMORY_MAX")
+    fields = {d["field"]: d for d in evaluate_drift(spec, live, snap)}
+    assert fields["workload_memory_max_env"]["severity"] == "restart_required"
+
+
+def test_workload_detection_walks_subgroups_and_treats_unreadable_as_active(
+    tmp_path,
+):
+    root = tmp_path / "cgroup"
+    service = root / "system.slice" / "haniel.service"
+    (service / "control").mkdir(parents=True)
+    (service / "workload" / "job").mkdir(parents=True)
+    (service / "cgroup.procs").write_text("")
+    (service / "control" / "cgroup.procs").write_text("")
+    (service / "workload" / "cgroup.procs").write_text("")
+    (service / "workload" / "job" / "cgroup.procs").write_text("1234\n5678\n")
+
+    active, pids = detect_active_workload(
+        "/system.slice/haniel.service",
+        100,
+        cgroup_root=str(root),
+        read_score=lambda pid: {"1234": 200, "5678": 0}.get(pid, 0),
+    )
+    assert active is True
+    assert pids == [1234]
+
+    active, pids = detect_active_workload(
+        "/system.slice/haniel.service",
+        100,
+        cgroup_root=str(root),
+        read_score=lambda pid: 0,
+    )
+    assert active is False
+    assert pids == []
+
+    active, _ = detect_active_workload(
+        "/system.slice/missing.service", 100, cgroup_root=str(root)
+    )
+    assert active is True
+
+    active, _ = detect_active_workload("", 100, cgroup_root=str(root))
+    assert active is True
+
+    broken = root / "system.slice" / "broken.service"
+    broken.mkdir(parents=True)
+    active, _ = detect_active_workload(
+        "/system.slice/broken.service", 100, cgroup_root=str(root)
+    )
+    assert active is True
 
 
 def test_python_package_detection_handles_mapping_and_distributions(
@@ -406,3 +468,42 @@ def test_cli_scale_execute_dry_run_flags(monkeypatch, capsys):
     )
     assert json.loads(capsys.readouterr().out) == {"dry_run": False}
     assert calls[-1]["dry_run"] is False and calls[-1]["reason"] == "grow"
+
+
+def test_profile_without_isolation_fields_renders_and_drifts_unchanged():
+    profile = {
+        "instance": PROFILE["instance"],
+        "systemd": {"service_name": "haniel.service"},
+    }
+    inv = LinodeInventory.model_validate(
+        {
+            "profiles": {"plain": profile},
+            "nodes": [
+                {
+                    "label": "worker-09",
+                    "profile": "plain",
+                    "instance_id": 109,
+                    "host": "192.0.2.19",
+                }
+            ],
+        }
+    )
+    spec = inv.resolve_node("worker-09")
+    bundle = render_node_bundle(spec)
+    assert (
+        bundle["drop_ins"]["30-memory-isolation.conf"]
+        == "[Service]\nOOMPolicy=continue\n"
+    )
+    assert (
+        "Description=Houston worker service" in bundle["systemd_unit"]
+    )
+    assert "RestartSec" not in bundle["systemd_unit"]
+    assert not any("slice" in key.lower() for key in bundle)
+    live = live_instance(109, "worker-09", "192.0.2.19")
+    assert evaluate_drift(spec, live, snapshot_for(spec)) == []
+    snap = snapshot_for(spec)
+    snap["systemd"]["drop_ins"]["30-memory-isolation.conf"] = (
+        "[Service]\nOOMPolicy=kill\n"
+    )
+    fields = {d["field"]: d for d in evaluate_drift(spec, live, snap)}
+    assert fields["drop_in:30-memory-isolation.conf"]["severity"] == "restart_required"

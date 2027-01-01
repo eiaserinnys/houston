@@ -34,9 +34,11 @@ PROFILE = {
         "cgroup": {"memory_max": "13.5G", "memory_swap_max": "2G"},
         "isolation": {
             "control_plane_oom_score_adj": -500,
-            "child_scope_slice": "houston-worker.slice",
-            "child_slice_memory_max": "10G",
-            "session_isolation_mode": "enforce",
+            "delegate_controllers": ["memory", "pids"],
+            "delegate_subgroup": "control",
+            "workload_subgroup": "workload",
+            "workload_memory_max": "10G",
+            "workload_memory_max_env": "WORKLOAD_MEMORY_MAX",
         },
     },
     "runtimes": {
@@ -191,16 +193,11 @@ class FakeRunPod:
 
 def snapshot_for(spec, **patch):
     bundle = render_node_bundle(spec)
-    env = {
-        "TMPDIR": spec.os.tmpdir,
-        "HOUSTON_SESSION_ISOLATION_MODE": spec.systemd.isolation.session_isolation_mode,
-    }
-    if spec.systemd.isolation.worker_child_oom_score_adj is not None:
-        env["HOUSTON_CHILD_OOM_SCORE_ADJUST"] = str(
-            spec.systemd.isolation.worker_child_oom_score_adj
-        )
-    if spec.systemd.isolation.child_scope_slice:
-        env["HOUSTON_CHILD_SCOPE_SLICE"] = spec.systemd.isolation.child_scope_slice
+    iso = spec.systemd.isolation
+    control_group = "/system.slice/" + bundle["service_name"]
+    env = {"TMPDIR": spec.os.tmpdir}
+    if iso.workload_memory_max_env and iso.workload_memory_max:
+        env[iso.workload_memory_max_env] = iso.workload_memory_max
     snap = {
         "systemd": {
             "unit": {
@@ -211,19 +208,20 @@ def snapshot_for(spec, **patch):
                 "TMPDIR": spec.os.tmpdir,
             },
             "env": env,
-            "oom_score_adjust": spec.systemd.isolation.control_plane_oom_score_adj or 0,
+            "oom_score_adjust": iso.control_plane_oom_score_adj or 0,
             "drop_ins": dict(bundle["drop_ins"]),
-            "slice": {
-                "name": spec.systemd.isolation.child_scope_slice or "",
-                "MemoryMax": spec.systemd.isolation.child_slice_memory_max or "infinity",
-                "MemoryHigh": "infinity",
-                "MemorySwapMax": (
-                    getattr(
-                        spec.systemd.isolation, "child_slice_memory_swap_max", None
-                    )
-                    or "infinity"
-                ),
-            },
+            "control_group": control_group,
+            "delegate_controllers": " ".join(iso.delegate_controllers),
+            "delegate_subgroup": iso.delegate_subgroup,
+            "main_pid": 4321,
+            "main_cgroup": (
+                control_group + "/" + iso.delegate_subgroup
+                if iso.delegate_subgroup
+                else control_group
+            ),
+            "workload_memory_max": (
+                iso.workload_memory_max if iso.workload_subgroup else None
+            ),
         },
         "ipv4_prefer_unit": {
             "exists": bundle["ipv4_prefer_unit"] is not None,
@@ -404,7 +402,6 @@ def test_drift_ssh_classification(harness):
     safe["ipv6_unreachable_routes"] = []
     safe["tmp_mount_masked"] = False
     safe["swap_gb"] = 0.0
-    safe["systemd"]["drop_ins"]["30-memory-isolation.conf"] = "[Service]\nMemoryMax=1G\n"
     safe["ipv4_prefer_unit"]["content"] = "[Unit]\nstale\n"
     c = harness(snapshots={"worker-01": safe})
     node = c.post_json("/v1/linode/drift", {"node": "worker-01"}, "worker").json()["nodes"][0]
@@ -417,7 +414,6 @@ def test_drift_ssh_classification(harness):
         "ipv6_unreachable_route:2001:db8:10::/48",
         "tmp_mount_masked",
         "swap_gb",
-        "drop_in:30-memory-isolation.conf",
         "ipv4_prefer_unit:ipv4-prefer.service",
     ]:
         assert by_field[field]["severity"] == "safe_online", field
@@ -426,7 +422,14 @@ def test_drift_ssh_classification(harness):
     restart["systemd"]["unit"]["MemoryMax"] = "8G"
     restart["systemd"]["unit"]["TMPDIR"] = "/tmp"
     restart["systemd"]["oom_score_adjust"] = 0
-    restart["systemd"]["env"].pop("HOUSTON_CHILD_SCOPE_SLICE")
+    restart["systemd"]["drop_ins"]["30-memory-isolation.conf"] = (
+        "[Service]\nMemoryMax=1G\n"
+    )
+    restart["systemd"]["delegate_controllers"] = "memory"
+    restart["systemd"]["delegate_subgroup"] = "other"
+    restart["systemd"]["main_cgroup"] = "/system.slice/haniel.service"
+    restart["systemd"]["workload_memory_max"] = "8G"
+    restart["systemd"]["env"]["WORKLOAD_MEMORY_MAX"] = "8G"
     restart["healthchecks"]["systemd_active"]["haniel.service"] = False
     restart["healthchecks"]["http_local"]["http://127.0.0.1:4105/health"] = {
         "status": 500,
@@ -440,7 +443,12 @@ def test_drift_ssh_classification(harness):
         "unit:MemoryMax",
         "unit:TMPDIR",
         "oom_score_adjust",
-        "child_scope_slice",
+        "drop_in:30-memory-isolation.conf",
+        "delegate_controllers",
+        "delegate_subgroup",
+        "main_pid_cgroup",
+        "workload_memory_max",
+        "workload_memory_max_env",
         "health:systemd_active:haniel.service",
         "health:http:http://127.0.0.1:4105/health",
         "health:tcp:127.0.0.1:4105",
@@ -734,3 +742,45 @@ def test_apply_restart_hold_and_force(harness):
         for s in node["skipped"]
     )
     assert not any("systemctl restart" in s for s in c3.transport.scripts())
+
+
+def test_dropin_drift_is_not_written_without_restart(harness):
+    inv = LinodeInventory.model_validate(INVENTORY)
+    spec = inv.resolve_node("worker-01")
+    drifted = snapshot_for(spec)
+    drifted["systemd"]["drop_ins"]["30-memory-isolation.conf"] = (
+        "[Service]\nOOMPolicy=continue\n"
+    )
+    healthy = snapshot_for(spec)
+    c = harness(snapshots={"worker-01": [copy.deepcopy(drifted), copy.deepcopy(healthy)]})
+    body = c.post_json(
+        "/v1/linode/apply",
+        {"node": "worker-01", "dry_run": False, "reason": "dropin only"},
+    ).json()
+    node = body["nodes"][0]
+    assert node["status"] == "applied"
+    assert any(
+        s["field"] == "drop_in:30-memory-isolation.conf"
+        and s["reason"] == "restart_not_allowed"
+        for s in node["skipped"]
+    )
+    assert not any(".d/30-memory-isolation.conf" in s for s in c.transport.scripts())
+    assert not any("systemctl restart" in s for s in c.transport.scripts())
+
+    c2 = harness(snapshots={"worker-01": [copy.deepcopy(drifted), copy.deepcopy(healthy)]})
+    body = c2.post_json(
+        "/v1/linode/apply",
+        {
+            "node": "worker-01",
+            "dry_run": False,
+            "reason": "dropin restart",
+            "allow_restart": True,
+        },
+    ).json()
+    node = body["nodes"][0]
+    assert "drop_in:30-memory-isolation.conf" in node["applied"]
+    scripts = c2.transport.scripts("worker-01")
+    rewrites = [s for s in scripts if "systemctl restart haniel.service" in s]
+    assert len(rewrites) == 1
+    assert "HOUSTON_UNIT" in rewrites[0]
+    assert ".d/30-memory-isolation.conf" in rewrites[0]

@@ -17,7 +17,7 @@ def _service_unit(spec):
     cgroup = spec.systemd.cgroup
     lines = [
         "[Unit]",
-        "Description=Houston worker service",
+        f"Description={spec.systemd.description}",
         "After=network-online.target",
         "Wants=network-online.target",
         "",
@@ -30,8 +30,10 @@ def _service_unit(spec):
         "KillMode=mixed",
         "TimeoutStopSec=120",
         "Restart=on-failure",
-        f"OOMPolicy={cgroup.oom_policy}",
     ]
+    if spec.systemd.restart_sec is not None:
+        lines.append(f"RestartSec={spec.systemd.restart_sec}")
+    lines.append(f"OOMPolicy={cgroup.oom_policy}")
     if cgroup.memory_max:
         lines.append(f"MemoryMax={cgroup.memory_max}")
     if cgroup.memory_high:
@@ -58,19 +60,13 @@ def _isolation_dropin(spec):
         lines.append(f"MemorySwapMax={cgroup.memory_swap_max}")
     if iso.control_plane_oom_score_adj is not None:
         lines.append(f"OOMScoreAdjust={iso.control_plane_oom_score_adj}")
-    if iso.session_isolation_mode:
+    if iso.delegate_controllers:
+        lines.append("Delegate=" + " ".join(iso.delegate_controllers))
+    if iso.delegate_subgroup:
+        lines.append(f"DelegateSubgroup={iso.delegate_subgroup}")
+    if iso.workload_memory_max_env and iso.workload_memory_max:
         lines.append(
-            f"Environment=HOUSTON_SESSION_ISOLATION_MODE={iso.session_isolation_mode}"
-        )
-    if iso.worker_child_oom_score_adj is not None:
-        lines.append(
-            f"Environment=HOUSTON_CHILD_OOM_SCORE_ADJUST={iso.worker_child_oom_score_adj}"
-        )
-    if iso.child_scope_slice:
-        lines.append(f"Environment=HOUSTON_CHILD_SCOPE_SLICE={iso.child_scope_slice}")
-    if iso.protected_processes:
-        lines.append(
-            "Environment=HOUSTON_PROTECTED_PROCESSES=" + ",".join(iso.protected_processes)
+            f"Environment={iso.workload_memory_max_env}={iso.workload_memory_max}"
         )
     lines.append("")
     return "\n".join(lines)
@@ -81,21 +77,6 @@ def _drop_ins(spec):
     if spec.systemd.emit_isolation_dropin:
         drop_ins["30-memory-isolation.conf"] = _isolation_dropin(spec)
     return drop_ins
-
-
-def _child_slice_unit(spec):
-    iso = spec.systemd.isolation
-    if not iso.child_scope_slice:
-        return None
-    lines = ["[Slice]"]
-    if iso.child_slice_memory_max:
-        lines.append(f"MemoryMax={iso.child_slice_memory_max}")
-    if iso.child_slice_memory_high:
-        lines.append(f"MemoryHigh={iso.child_slice_memory_high}")
-    if iso.child_slice_memory_swap_max:
-        lines.append(f"MemorySwapMax={iso.child_slice_memory_swap_max}")
-    lines.append("")
-    return "\n".join(lines)
 
 
 def _ipv4_prefer_unit(spec):
@@ -229,15 +210,6 @@ def _write_bootstrap(spec):
     drop_dir = f"/etc/systemd/system/{service}.d"
     for name, content in drop_ins.items():
         parts.append(_heredoc(f"{drop_dir}/{name}", content, "HOUSTON_DROPIN"))
-    slice_unit = _child_slice_unit(spec)
-    if slice_unit is not None:
-        parts.append(
-            _heredoc(
-                f"/etc/systemd/system/{spec.systemd.isolation.child_scope_slice}",
-                slice_unit,
-                "HOUSTON_SLICE",
-            )
-        )
     parts += ["systemctl daemon-reload", ""]
     if prefer is not None:
         parts.append(f"systemctl enable --now {q(spec.os.ipv4_prefer_unit)}")
@@ -286,7 +258,6 @@ def render_node_bundle(spec: ResolvedNodeSpec):
     return {
         "systemd_unit": _service_unit(spec),
         "drop_ins": drop_ins,
-        "child_slice_unit": _child_slice_unit(spec),
         "ipv4_prefer_unit": _ipv4_prefer_unit(spec),
         "tmpfiles_conf": _tmpfiles_conf(spec),
         "bootstrap_script": _write_bootstrap(spec),

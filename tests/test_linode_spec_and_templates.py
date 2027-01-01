@@ -2,7 +2,9 @@ import copy
 import subprocess
 
 import pytest
+from pydantic import ValidationError
 
+from houston.providers.linode.apply import render_apply_script
 from houston.providers.linode.spec import LinodeInventory
 from houston.providers.linode.templates import render_node_bundle
 
@@ -42,12 +44,11 @@ PROFILE = {
         },
         "isolation": {
             "control_plane_oom_score_adj": -500,
-            "worker_child_oom_score_adj": 500,
-            "child_scope_slice": "houston-worker.slice",
-            "child_slice_memory_max": "10G",
-            "child_slice_memory_high": "9G",
-            "session_isolation_mode": "enforce",
-            "protected_processes": ["haniel", "soul-server"],
+            "delegate_controllers": ["memory", "pids"],
+            "delegate_subgroup": "control",
+            "workload_subgroup": "workload",
+            "workload_memory_max": "10G",
+            "workload_memory_max_env": "WORKLOAD_MEMORY_MAX",
         },
     },
     "runtimes": {
@@ -200,16 +201,17 @@ def test_render_memory_isolation():
         "MemoryHigh=11G",
         "MemorySwapMax=2G",
         "OOMScoreAdjust=-500",
-        "HOUSTON_SESSION_ISOLATION_MODE=enforce",
-        "HOUSTON_CHILD_OOM_SCORE_ADJUST=500",
-        "HOUSTON_CHILD_SCOPE_SLICE=houston-worker.slice",
-        "HOUSTON_PROTECTED_PROCESSES=haniel,soul-server",
+        "Delegate=memory pids",
+        "DelegateSubgroup=control",
+        "Environment=WORKLOAD_MEMORY_MAX=10G",
     ]:
         assert line in confinement, line
+    assert "Environment=HOUSTON_" not in confinement
+    assert "Environment=HOUSTON_" not in unit
     assert "LimitNOFILE=65536" in bundle["drop_ins"]["10-custom.conf"]
-    slice_unit = bundle["child_slice_unit"]
-    assert "[Slice]" in slice_unit
-    assert "MemoryMax=10G" in slice_unit and "MemoryHigh=9G" in slice_unit
+    assert ".slice" not in bundle["bootstrap_script"]
+    assert "[Slice]" not in bundle["bootstrap_script"]
+    assert not any("slice" in key.lower() for key in bundle)
     assert bundle["tmpfiles_conf"] == "d /var/tmp/worker 0755 worker worker 30d\n"
     prefer = bundle["ipv4_prefer_unit"]
     assert "Type=oneshot" in prefer
@@ -220,10 +222,16 @@ def test_render_memory_isolation():
 def test_render_minimal_omits_optional_units():
     spec = inventory().resolve_node("mini-01")
     bundle = render_node_bundle(spec)
-    assert bundle["child_slice_unit"] is None
     assert bundle["ipv4_prefer_unit"] is None
     assert list(bundle["drop_ins"]) == ["30-memory-isolation.conf"]
-    assert "OOMScoreAdjust" not in bundle["drop_ins"]["30-memory-isolation.conf"]
+    dropin = bundle["drop_ins"]["30-memory-isolation.conf"]
+    assert "OOMScoreAdjust" not in dropin
+    assert "Delegate" not in dropin
+    assert "Environment=" not in dropin
+    assert not any("slice" in key.lower() for key in bundle)
+    assert ".slice" not in bundle["bootstrap_script"]
+    assert "Description=Houston worker service" in bundle["systemd_unit"]
+    assert "RestartSec=" not in bundle["systemd_unit"]
 
 
 def test_bootstrap_and_plan(tmp_path):
@@ -303,9 +311,8 @@ def test_ssh_enabled_defaults_to_role_and_honours_override():
     )
 
 
-def test_render_service_identity_slice_swap_and_ipv4_prefer_description():
+def test_render_service_identity_and_ipv4_prefer_description():
     profile = copy.deepcopy(PROFILE)
-    profile["systemd"]["isolation"]["child_slice_memory_swap_max"] = "2G"
     profile["os"]["ipv4_prefer_description"] = "Custom IPv4 preference"
     inv = LinodeInventory.model_validate(
         {
@@ -318,8 +325,6 @@ def test_render_service_identity_slice_swap_and_ipv4_prefer_description():
     unit = bundle["systemd_unit"]
     assert "User=worker" in unit
     assert "Group=worker" in unit
-    slice_unit = bundle["child_slice_unit"]
-    assert "MemorySwapMax=2G" in slice_unit
     prefer = bundle["ipv4_prefer_unit"]
     assert "Description=Custom IPv4 preference" in prefer
     for prefix in ["2001:db8:10::/48", "2001:db8:20::/48"]:
@@ -349,3 +354,64 @@ def test_bootstrap_venv_creation_fails_loudly():
     ) in script
     assert "/bin/python -m venv" not in script
     assert "2>/dev/null || true" not in script
+
+
+def test_delegated_isolation_render_and_validation():
+    spec = inventory().resolve_node("worker-01")
+    bundle = render_node_bundle(spec)
+    dropin = bundle["drop_ins"]["30-memory-isolation.conf"]
+    assert "Delegate=memory pids" in dropin
+    assert "DelegateSubgroup=control" in dropin
+    assert "Environment=WORKLOAD_MEMORY_MAX=10G" in dropin
+    assert "Environment=HOUSTON_" not in dropin
+    assert ".slice" not in bundle["bootstrap_script"]
+    assert "[Slice]" not in bundle["bootstrap_script"]
+    assert not any("slice" in key.lower() for key in bundle)
+
+    invalid_profiles = []
+    fractional = copy.deepcopy(PROFILE)
+    fractional["systemd"]["isolation"]["workload_memory_max"] = "13.5G"
+    invalid_profiles.append(fractional)
+    zero = copy.deepcopy(PROFILE)
+    zero["systemd"]["isolation"]["workload_memory_max"] = "0G"
+    invalid_profiles.append(zero)
+    bad_unit = copy.deepcopy(PROFILE)
+    bad_unit["systemd"]["isolation"]["workload_memory_max"] = "10T"
+    invalid_profiles.append(bad_unit)
+    missing_env = copy.deepcopy(PROFILE)
+    del missing_env["systemd"]["isolation"]["workload_memory_max_env"]
+    invalid_profiles.append(missing_env)
+    missing_subgroup = copy.deepcopy(PROFILE)
+    del missing_subgroup["systemd"]["isolation"]["workload_subgroup"]
+    invalid_profiles.append(missing_subgroup)
+    missing_delegate = copy.deepcopy(PROFILE)
+    del missing_delegate["systemd"]["isolation"]["delegate_subgroup"]
+    invalid_profiles.append(missing_delegate)
+    for profile in invalid_profiles:
+        with pytest.raises(ValidationError):
+            LinodeInventory.model_validate(
+                {
+                    "profiles": {"standard": profile},
+                    "nodes": [{"label": "worker-01", "profile": "standard"}],
+                }
+            )
+
+
+def test_systemd_unit_renders_description_and_restart_sec():
+    profile = copy.deepcopy(PROFILE)
+    profile["systemd"]["description"] = "Worker runtime"
+    profile["systemd"]["restart_sec"] = 7
+    inv = LinodeInventory.model_validate(
+        {
+            "profiles": {"standard": profile},
+            "nodes": [{"label": "worker-01", "profile": "standard"}],
+        }
+    )
+    spec = inv.resolve_node("worker-01")
+    bundle = render_node_bundle(spec)
+    unit = bundle["systemd_unit"]
+    assert "Description=Worker runtime" in unit
+    assert "RestartSec=7" in unit
+    script = render_apply_script(spec, ["unit:MemoryMax"])
+    assert "Description=Worker runtime" in script
+    assert "RestartSec=7" in script

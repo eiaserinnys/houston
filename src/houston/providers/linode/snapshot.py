@@ -2,6 +2,7 @@ import importlib.metadata
 import importlib.util
 import inspect
 import json
+import os
 import textwrap
 
 from .templates import _unit_name
@@ -88,6 +89,63 @@ def python_package_present(pkg):
         return False
 
 
+def scan_workload_pids(cgroup_dir, threshold=100, read_score=None):
+    if not os.path.isdir(cgroup_dir):
+        return False, []
+    pending = [cgroup_dir]
+    pids = []
+    while pending:
+        current = pending.pop()
+        try:
+            names = os.listdir(current)
+        except OSError:
+            return False, pids
+        if "cgroup.procs" not in names:
+            return False, pids
+        try:
+            with open(os.path.join(current, "cgroup.procs"), encoding="utf-8") as handle:
+                text = handle.read()
+        except OSError:
+            return False, pids
+        for token in text.split():
+            try:
+                pid = int(token)
+            except ValueError:
+                continue
+            if read_score is None:
+                try:
+                    with open(
+                        "/proc/" + token + "/oom_score_adj", encoding="utf-8"
+                    ) as handle:
+                        score = int(handle.read().strip())
+                except (OSError, ValueError):
+                    score = None
+            else:
+                score = read_score(token)
+            if score is not None and score >= threshold:
+                pids.append(pid)
+        for name in names:
+            path = os.path.join(current, name)
+            if os.path.isdir(path):
+                pending.append(path)
+    return True, pids
+
+
+def detect_active_workload(
+    control_group, threshold=100, cgroup_root="/sys/fs/cgroup", read_score=None
+):
+    if not control_group:
+        return True, []
+    readable, pids = scan_workload_pids(
+        cgroup_root.rstrip("/") + "/" + control_group.lstrip("/"),
+        threshold,
+        read_score,
+    )
+    if not readable:
+        return True, pids
+    return bool(pids), pids
+
+
 SNAPSHOT_PY = r'''
 import importlib.metadata
 import importlib.util
@@ -102,6 +160,7 @@ import urllib.request
 PARAMS = json.loads(__PARAMS_JSON__)
 __RUNNER_PARSE__
 __PACKAGE_PRESENT__
+__WORKLOAD_HELPERS__
 
 
 def sh(*args):
@@ -156,19 +215,6 @@ def snapshot():
         for name in sorted(os.listdir(drop_dir)):
             if name.endswith(".conf"):
                 drop_ins[name] = read_text(os.path.join(drop_dir, name))
-    slice_name = PARAMS["slice"]
-    slice_data = {
-        "name": slice_name or "",
-        "MemoryMax": "infinity",
-        "MemoryHigh": "infinity",
-        "MemorySwapMax": "infinity",
-    }
-    if slice_name:
-        slice_data["MemoryMax"] = norm_bytes(prop(slice_name, "MemoryMax")) or "infinity"
-        slice_data["MemoryHigh"] = norm_bytes(prop(slice_name, "MemoryHigh")) or "infinity"
-        slice_data["MemorySwapMax"] = (
-            norm_bytes(prop(slice_name, "MemorySwapMax")) or "infinity"
-        )
     prefer = PARAMS["ipv4_unit"]
     prefer_exists = os.path.exists(prefer)
     routes = []
@@ -269,26 +315,35 @@ def snapshot():
             or (name + ".service") in config_services
         )
         runner_services[name] = active or declared
-    workloads = False
-    workload_pids = []
-    if slice_name:
-        tasks = prop(slice_name, "TasksCurrent")
-        workloads = bool(tasks.isdigit() and int(tasks) > 0)
-    else:
-        control_group = prop(service, "ControlGroup")
-        threshold = int(PARAMS["workload_oom_threshold"])
-        if control_group:
-            procs = read_text(
-                "/sys/fs/cgroup" + control_group + "/cgroup.procs"
-            ).split()
-            for pid in procs:
-                adj = read_text("/proc/" + pid + "/oom_score_adj").strip()
-                try:
-                    if int(adj) >= threshold:
-                        workload_pids.append(int(pid))
-                except ValueError:
-                    continue
-        workloads = bool(workload_pids)
+    control_group = prop(service, "ControlGroup")
+    threshold = int(PARAMS["workload_oom_threshold"])
+    workloads, workload_pids = detect_active_workload(control_group, threshold)
+    delegate_controllers = prop(service, "DelegateControllers")
+    delegate_subgroup = prop(service, "DelegateSubgroup")
+    main_pid = 0
+    raw_main_pid = prop(service, "MainPID")
+    if raw_main_pid.isdigit():
+        main_pid = int(raw_main_pid)
+    main_cgroup = ""
+    if main_pid:
+        for line in read_text("/proc/" + str(main_pid) + "/cgroup").splitlines():
+            if line.startswith("0::"):
+                main_cgroup = line[3:].strip()
+    workload_memory_max = None
+    workload_subgroup = PARAMS["workload_subgroup"]
+    if workload_subgroup and control_group:
+        path = (
+            "/sys/fs/cgroup"
+            + control_group.rstrip("/")
+            + "/"
+            + workload_subgroup
+            + "/memory.max"
+        )
+        try:
+            with open(path, encoding="utf-8") as handle:
+                workload_memory_max = handle.read().strip()
+        except OSError:
+            workload_memory_max = None
     return {
         "systemd": {
             "unit": {
@@ -301,7 +356,12 @@ def snapshot():
             "env": env,
             "oom_score_adjust": int(prop(service, "OOMScoreAdjust") or 0),
             "drop_ins": drop_ins,
-            "slice": slice_data,
+            "control_group": control_group,
+            "delegate_controllers": delegate_controllers,
+            "delegate_subgroup": delegate_subgroup,
+            "main_pid": main_pid,
+            "main_cgroup": main_cgroup,
+            "workload_memory_max": workload_memory_max,
         },
         "ipv4_prefer_unit": {
             "exists": prefer_exists,
@@ -351,7 +411,7 @@ def snapshot_params(spec):
     return {
         "service": service,
         "dropin_dir": f"/etc/systemd/system/{service}.d",
-        "slice": spec.systemd.isolation.child_scope_slice or "",
+        "workload_subgroup": spec.systemd.isolation.workload_subgroup or "",
         "ipv4_unit": f"/etc/systemd/system/{spec.os.ipv4_prefer_unit}",
         "ipv4_unit_name": spec.os.ipv4_prefer_unit,
         "tmpfiles": spec.os.resolved_tmpfiles_path,
@@ -378,9 +438,14 @@ def snapshot_script(spec):
     params = json.dumps(snapshot_params(spec))
     parser = textwrap.dedent(inspect.getsource(parse_runner_names)).strip()
     package_present = textwrap.dedent(inspect.getsource(python_package_present)).strip()
+    workload_helpers = "\n\n".join(
+        textwrap.dedent(inspect.getsource(function)).strip()
+        for function in (scan_workload_pids, detect_active_workload)
+    )
     body = (
         SNAPSHOT_PY.replace("__RUNNER_PARSE__", parser)
         .replace("__PACKAGE_PRESENT__", package_present)
+        .replace("__WORKLOAD_HELPERS__", workload_helpers)
         .replace("__PARAMS_JSON__", repr(params))
     )
     return "python3 - <<'HOUSTON_SNAPSHOT_PY'\n" + body.strip() + "\nHOUSTON_SNAPSHOT_PY\n"

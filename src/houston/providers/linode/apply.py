@@ -16,10 +16,11 @@ from .templates import _heredoc, _ipv4_prefer_unit, _unit_name, render_node_bund
 
 UNIT_FIELDS = {
     "oom_score_adjust",
-    "child_scope_slice",
-    "worker_child_oom_score_adj",
-    "session_isolation_mode",
-    "protected_processes",
+    "delegate_controllers",
+    "delegate_subgroup",
+    "main_pid_cgroup",
+    "workload_memory_max",
+    "workload_memory_max_env",
 }
 
 
@@ -33,7 +34,7 @@ class ApplyRequest(BaseModel, extra="forbid"):
 
 
 def _is_unit_field(field):
-    return field.startswith(("unit:", "child_slice:")) or field in UNIT_FIELDS
+    return field.startswith(("unit:", "drop_in:")) or field in UNIT_FIELDS
 
 
 def render_apply_script(spec, fields):
@@ -105,20 +106,6 @@ def render_apply_script(spec, fields):
             "fi",
             "",
         ]
-    drop_fields = {f.split(":", 1)[1] for f in fields if f.startswith("drop_in:")}
-    for name in sorted(drop_fields):
-        content = bundle["drop_ins"].get(name)
-        if content is not None:
-            service = _unit_name(spec.systemd.service_name)
-            parts.append(
-                _heredoc(
-                    f"/etc/systemd/system/{service}.d/{name}",
-                    content,
-                    "HOUSTON_DROPIN",
-                )
-            )
-    if drop_fields and not any(_is_unit_field(f) for f in fields):
-        parts += ["systemctl daemon-reload", ""]
     unit_fields = [f for f in fields if _is_unit_field(f)]
     if unit_fields:
         service = _unit_name(spec.systemd.service_name)
@@ -131,14 +118,6 @@ def render_apply_script(spec, fields):
                     f"/etc/systemd/system/{service}.d/{name}",
                     content,
                     "HOUSTON_DROPIN",
-                )
-            )
-        if bundle["child_slice_unit"] is not None:
-            parts.append(
-                _heredoc(
-                    f"/etc/systemd/system/{spec.systemd.isolation.child_scope_slice}",
-                    bundle["child_slice_unit"],
-                    "HOUSTON_SLICE",
                 )
             )
         parts += [

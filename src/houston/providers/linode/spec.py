@@ -1,7 +1,10 @@
+import re
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+_MEMORY_MAX_PATTERN = re.compile(r"[1-9][0-9]*[KMG]?")
 
 
 class Strict(BaseModel):
@@ -48,19 +51,43 @@ class CgroupMemoryPolicy(Strict):
 
 class IsolationPolicy(Strict):
     control_plane_oom_score_adj: int | None = None
-    worker_child_oom_score_adj: int | None = None
-    child_scope_slice: str | None = None
-    child_slice_memory_max: str | None = None
-    child_slice_memory_high: str | None = None
-    child_slice_memory_swap_max: str | None = None
-    session_isolation_mode: str | None = None
-    protected_processes: list[str] = Field(default_factory=list)
+    delegate_controllers: list[str] = Field(default_factory=list)
+    delegate_subgroup: str | None = None
+    workload_subgroup: str | None = None
+    workload_memory_max: str | None = None
+    workload_memory_max_env: str | None = None
+
+    @model_validator(mode="after")
+    def validate_workload(self):
+        workload = (
+            self.workload_subgroup,
+            self.workload_memory_max,
+            self.workload_memory_max_env,
+        )
+        present = [value is not None for value in workload]
+        if any(present) and not all(present):
+            raise ValueError(
+                "workload_subgroup, workload_memory_max and "
+                "workload_memory_max_env must be set together"
+            )
+        if self.workload_subgroup is not None and not self.delegate_subgroup:
+            raise ValueError("workload settings require delegate_subgroup")
+        if self.workload_memory_max is not None and not _MEMORY_MAX_PATTERN.fullmatch(
+            self.workload_memory_max
+        ):
+            raise ValueError(
+                "workload_memory_max must be a positive integer with an optional "
+                "K, M or G unit"
+            )
+        return self
 
 
 class SystemdSpec(Strict):
     service_name: str = "haniel.service"
+    description: str = "Houston worker service"
     working_dir: str = "/home/worker/runner"
     exec_start: str = "/usr/bin/env runner"
+    restart_sec: int | None = None
     environment: dict[str, str] = Field(default_factory=dict)
     drop_ins: dict[str, str] = Field(default_factory=dict)
     emit_isolation_dropin: bool = True

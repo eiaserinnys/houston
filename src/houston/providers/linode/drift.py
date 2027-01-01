@@ -108,11 +108,6 @@ def _safe_drift(spec, bundle, snapshot, drifts):
     expected_swap = float(spec.os.swap_gb)
     if expected_swap > 0 and actual_swap < expected_swap - 0.25:
         drifts.append(_drift("swap_gb", expected_swap, actual_swap, SAFE))
-    drop_ins = (snapshot.get("systemd") or {}).get("drop_ins") or {}
-    for name, content in bundle["drop_ins"].items():
-        actual = drop_ins.get(name)
-        if actual is None or actual.strip() != content.strip():
-            drifts.append(_drift(f"drop_in:{name}", True, False, SAFE))
     prefer = bundle["ipv4_prefer_unit"]
     if prefer is not None:
         actual_unit = snapshot.get("ipv4_prefer_unit") or {}
@@ -129,7 +124,7 @@ def _safe_drift(spec, bundle, snapshot, drifts):
             )
 
 
-def _restart_drift(spec, snapshot, drifts):
+def _restart_drift(spec, bundle, snapshot, drifts):
     systemd = snapshot.get("systemd") or {}
     unit = systemd.get("unit") or {}
     env = systemd.get("env") or {}
@@ -165,78 +160,62 @@ def _restart_drift(spec, snapshot, drifts):
                 RESTART,
             )
         )
-    if iso.child_scope_slice and env.get("HOUSTON_CHILD_SCOPE_SLICE") != iso.child_scope_slice:
-        drifts.append(
-            _drift(
-                "child_scope_slice",
-                iso.child_scope_slice,
-                env.get("HOUSTON_CHILD_SCOPE_SLICE"),
-                RESTART,
+    drop_ins = systemd.get("drop_ins") or {}
+    for name, content in bundle["drop_ins"].items():
+        actual = drop_ins.get(name)
+        if actual is None or actual.strip() != content.strip():
+            drifts.append(_drift(f"drop_in:{name}", True, False, RESTART))
+    if iso.delegate_controllers:
+        expected_tokens = sorted(set(iso.delegate_controllers))
+        actual = systemd.get("delegate_controllers")
+        actual_tokens = sorted(set(str(actual or "").split()))
+        if actual_tokens != expected_tokens:
+            drifts.append(
+                _drift(
+                    "delegate_controllers",
+                    " ".join(expected_tokens),
+                    actual,
+                    RESTART,
+                )
             )
+    if iso.delegate_subgroup:
+        if systemd.get("delegate_subgroup") != iso.delegate_subgroup:
+            drifts.append(
+                _drift(
+                    "delegate_subgroup",
+                    iso.delegate_subgroup,
+                    systemd.get("delegate_subgroup"),
+                    RESTART,
+                )
+            )
+        control_group = (systemd.get("control_group") or "").rstrip("/")
+        expected_cgroup = (
+            f"{control_group}/{iso.delegate_subgroup}" if control_group else None
         )
-    if iso.worker_child_oom_score_adj is not None:
-        expected_child = str(iso.worker_child_oom_score_adj)
-        if env.get("HOUSTON_CHILD_OOM_SCORE_ADJUST") != expected_child:
+        main_cgroup = (systemd.get("main_cgroup") or "").rstrip("/")
+        if not expected_cgroup or main_cgroup != expected_cgroup:
             drifts.append(
                 _drift(
-                    "worker_child_oom_score_adj",
-                    expected_child,
-                    env.get("HOUSTON_CHILD_OOM_SCORE_ADJUST"),
+                    "main_pid_cgroup",
+                    expected_cgroup,
+                    main_cgroup or None,
                     RESTART,
                 )
             )
-    if (
-        iso.session_isolation_mode
-        and env.get("HOUSTON_SESSION_ISOLATION_MODE") != iso.session_isolation_mode
-    ):
-        drifts.append(
-            _drift(
-                "session_isolation_mode",
-                iso.session_isolation_mode,
-                env.get("HOUSTON_SESSION_ISOLATION_MODE"),
-                RESTART,
+    if iso.workload_subgroup and iso.workload_memory_max:
+        actual = systemd.get("workload_memory_max")
+        if not actual or not _memory_equal(iso.workload_memory_max, actual):
+            drifts.append(
+                _drift("workload_memory_max", iso.workload_memory_max, actual, RESTART)
             )
-        )
-    if iso.protected_processes:
-        expected_protected = ",".join(iso.protected_processes)
-        if env.get("HOUSTON_PROTECTED_PROCESSES") != expected_protected:
+    if iso.workload_memory_max_env and iso.workload_memory_max:
+        actual = env.get(iso.workload_memory_max_env)
+        if actual != iso.workload_memory_max:
             drifts.append(
                 _drift(
-                    "protected_processes",
-                    expected_protected,
-                    env.get("HOUSTON_PROTECTED_PROCESSES"),
-                    RESTART,
-                )
-            )
-    slice_unit = systemd.get("slice") or {}
-    if iso.child_scope_slice:
-        expected_max = iso.child_slice_memory_max or "infinity"
-        expected_high = iso.child_slice_memory_high or "infinity"
-        expected_swap = iso.child_slice_memory_swap_max or "infinity"
-        if not _memory_equal(expected_max, slice_unit.get("MemoryMax")):
-            drifts.append(
-                _drift(
-                    "child_slice:MemoryMax",
-                    expected_max,
-                    slice_unit.get("MemoryMax"),
-                    RESTART,
-                )
-            )
-        if not _memory_equal(expected_high, slice_unit.get("MemoryHigh")):
-            drifts.append(
-                _drift(
-                    "child_slice:MemoryHigh",
-                    expected_high,
-                    slice_unit.get("MemoryHigh"),
-                    RESTART,
-                )
-            )
-        if not _memory_equal(expected_swap, slice_unit.get("MemorySwapMax")):
-            drifts.append(
-                _drift(
-                    "child_slice:MemorySwapMax",
-                    expected_swap,
-                    slice_unit.get("MemorySwapMax"),
+                    "workload_memory_max_env",
+                    iso.workload_memory_max,
+                    actual,
                     RESTART,
                 )
             )
@@ -349,7 +328,7 @@ def evaluate_drift(spec, live, snapshot=None):
         return drifts
     bundle = render_node_bundle(spec)
     _safe_drift(spec, bundle, snapshot, drifts)
-    _restart_drift(spec, snapshot, drifts)
+    _restart_drift(spec, bundle, snapshot, drifts)
     _health_drift(spec, snapshot, drifts)
     _replace_drift(spec, bundle, snapshot, drifts)
     return drifts
