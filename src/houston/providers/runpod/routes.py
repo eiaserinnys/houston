@@ -30,6 +30,7 @@ class Input(Ready):
     hedge: bool = False
     gpu: str | None = None
     gpu_fallbacks: list[str] = []
+    exclude_pods: list[str] = []
     image: str | None = None
     disk_gb: int | None = Field(None, gt=0)
     hourly_usd: float | None = Field(None, gt=0)
