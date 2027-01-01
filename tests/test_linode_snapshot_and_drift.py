@@ -353,6 +353,7 @@ def test_workload_detection_walks_subgroups_and_treats_unreadable_as_active(
 
     active, pids = detect_active_workload(
         "/system.slice/haniel.service",
+        "active",
         100,
         cgroup_root=str(root),
         read_score=lambda pid: {"1234": 200, "5678": 0}.get(pid, 0),
@@ -362,6 +363,7 @@ def test_workload_detection_walks_subgroups_and_treats_unreadable_as_active(
 
     active, pids = detect_active_workload(
         "/system.slice/haniel.service",
+        "active",
         100,
         cgroup_root=str(root),
         read_score=lambda pid: 0,
@@ -370,17 +372,22 @@ def test_workload_detection_walks_subgroups_and_treats_unreadable_as_active(
     assert pids == []
 
     active, _ = detect_active_workload(
-        "/system.slice/missing.service", 100, cgroup_root=str(root)
+        "/system.slice/missing.service", "active", 100, cgroup_root=str(root)
     )
     assert active is True
 
-    active, _ = detect_active_workload("", 100, cgroup_root=str(root))
+    active, _ = detect_active_workload(
+        "", "active", 100, cgroup_root=str(root)
+    )
+    assert active is False
+
+    active, _ = detect_active_workload("", "", 100, cgroup_root=str(root))
     assert active is True
 
     broken = root / "system.slice" / "broken.service"
     broken.mkdir(parents=True)
     active, _ = detect_active_workload(
-        "/system.slice/broken.service", 100, cgroup_root=str(root)
+        "/system.slice/broken.service", "active", 100, cgroup_root=str(root)
     )
     assert active is True
 

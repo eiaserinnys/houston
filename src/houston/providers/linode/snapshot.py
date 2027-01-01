@@ -132,10 +132,14 @@ def scan_workload_pids(cgroup_dir, threshold=100, read_score=None):
 
 
 def detect_active_workload(
-    control_group, threshold=100, cgroup_root="/sys/fs/cgroup", read_score=None
+    control_group,
+    active_state,
+    threshold=100,
+    cgroup_root="/sys/fs/cgroup",
+    read_score=None,
 ):
     if not control_group:
-        return True, []
+        return not active_state, []
     readable, pids = scan_workload_pids(
         cgroup_root.rstrip("/") + "/" + control_group.lstrip("/"),
         threshold,
@@ -316,8 +320,11 @@ def snapshot():
         )
         runner_services[name] = active or declared
     control_group = prop(service, "ControlGroup")
+    active_state = prop(service, "ActiveState")
     threshold = int(PARAMS["workload_oom_threshold"])
-    workloads, workload_pids = detect_active_workload(control_group, threshold)
+    workloads, workload_pids = detect_active_workload(
+        control_group, active_state, threshold
+    )
     delegate_controllers = prop(service, "DelegateControllers")
     delegate_subgroup = prop(service, "DelegateSubgroup")
     main_pid = 0

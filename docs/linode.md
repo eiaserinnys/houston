@@ -100,7 +100,9 @@ Severities:
   Active workload detection walks the service cgroup and all nested cgroups,
   reading `cgroup.procs` in each; any process with `oom_score_adj` of at least
   100 marks the node active. When the service cgroup or its process lists
-  cannot be read, the node is treated as active rather than idle.
+  cannot be read, the node is treated as active rather than idle. When the
+  service control group is empty, the node is idle if `ActiveState` is
+  non-empty and active if `ActiveState` is empty as well.
 
 A stopped or missing instance reports only the API drift and skips SSH.
 
