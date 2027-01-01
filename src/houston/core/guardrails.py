@@ -1,5 +1,8 @@
 from fastapi import HTTPException
 
+RATE_WINDOWS = ((600, 10), (3600, 15))
+HEDGE_RATE_WINDOWS = ((600, 8), (3600, 12))
+
 
 def capacity(reason):
     raise HTTPException(
@@ -22,7 +25,7 @@ def evict_idle(rows, slots, over):
     return min(idle, key=lambda r: r["idle_until"])["id"]
 
 
-def check(pool, now, group):
+def check(pool, now, group, hedge=False):
     db, c = pool.db, pool.cfg
     rows = db.execute(
         "select * from runpod_pods where state not in ('deleted','terminated_externally')"
@@ -32,6 +35,8 @@ def check(pool, now, group):
     total = len(ids | pool.remote.keys()) + len(slots)
     evict = None
     if total >= c.max_pods:
+        if hedge:
+            capacity("account_limit")
         evict = evict_idle(rows, slots, total > c.max_pods)
         if evict is None:
             capacity("account_limit")
@@ -67,12 +72,11 @@ def check(pool, now, group):
     return evict
 
 
-def check_rate(db, now):
+def check_rate(db, now, windows=RATE_WINDOWS):
     # An ok 'cold' row marks a created pod; the /create echo, dry runs and replays log 'requested'.
     condition = (
         "provider='runpod' and action='create' and outcome='ok' and reason='cold'"
     )
-    windows = [(600, 10), (3600, 15)]
     waits = []
     for seconds, limit in windows:
         rows = db.execute(

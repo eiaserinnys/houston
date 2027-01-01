@@ -8,11 +8,24 @@ from fastapi import HTTPException
 from ...core.audit import record
 from ...core.db import transaction
 from ...core.destroy import DestroyBasis as B
-from ...core.guardrails import capacity, check, check_rate
+from ...core.guardrails import (
+    HEDGE_RATE_WINDOWS,
+    RATE_WINDOWS,
+    capacity,
+    check,
+    check_rate,
+)
 from .billing import Billing, rate
 from .launch import Launch, classify, log_provider_error, rejected
 from .ledger import active, assign, forget, pod, replay
 from .reaper import destroy, evaluate_deletion_basis, sweep
+
+
+def idle_expiry(config, row, args, now, floor_minutes):
+    if row["quarantined_at"] is not None:
+        return now
+    ttl = args.idle_ttl_minutes or row["idle_ttl_minutes"] or config.idle_ttl_minutes
+    return now + max(ttl, floor_minutes) * 60
 
 
 class Pool:
@@ -135,9 +148,11 @@ class Pool:
             with transaction(db):
                 if prior := replay(db, user, key, payload):
                     return prior
-                evict = check(self, now, args.pool)
+                evict = check(self, now, args.pool, args.hedge)
                 if index == 0:
-                    check_rate(db, now)
+                    check_rate(
+                        db, now, HEDGE_RATE_WINDOWS if args.hedge else RATE_WINDOWS
+                    )
                     record(db, "create", user.name, name, "cold", "intent")
                 if key:
                     db.execute(
@@ -281,14 +296,8 @@ class Pool:
         if p["mode"] == "oneshot" or (args.terminate and not blocked):
             await destroy(self, id, B.OWNER, user.name, now)
             return release | {"deleted": True}
-        idle_until = (
-            now
-            if p["quarantined_at"] is not None
-            else (
-                now
-                + (args.idle_ttl_minutes or p["idle_ttl_minutes"] or c.idle_ttl_minutes)
-                * 60
-            )
+        idle_until = idle_expiry(
+            c, p, args, now, c.idle_ttl_minutes if shared and not admin else 0
         )
         with transaction(db):
             db.execute(
