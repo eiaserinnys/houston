@@ -101,11 +101,15 @@ class Pool:
             return prior
         if not once:
             with transaction(db):
-                for row in db.execute(
+                rows = db.execute(
                     "select * from runpod_pods where state='idle' and quarantined_at is null and mode='pool' and pool=? and created+lifetime>? order by idle_until",
                     (args.pool, now + args.minutes * 60 + 300),
-                ):
+                )
+                rank = {gpu: i for i, gpu in enumerate(spec.candidates)}
+                for row in sorted(rows, key=lambda r: rank.get(r["gpu"], len(rank))):
                     id = row["id"]
+                    if id in args.exclude_pods:
+                        continue
                     if (
                         id in self.remote
                         and spec.matches(row, self.snapshots[id])
